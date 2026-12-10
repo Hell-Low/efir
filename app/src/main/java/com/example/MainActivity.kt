@@ -2,20 +2,42 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -26,10 +48,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -43,6 +67,9 @@ import androidx.navigation.navArgument
 import com.example.ui.EtherViewModel
 import com.example.ui.screens.CallOverlay
 import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.ChatsTabScreen
+import com.example.ui.screens.ConnectByCodeDialog
+import com.example.ui.screens.GitHubUpdateDialog
 import com.example.ui.screens.PeersScreen
 import com.example.ui.theme.EtherTheme
 import com.example.vpn.EtherMeshVpnService
@@ -60,8 +87,13 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private const val ROUTE_PEERS = "peers"
+private const val ROUTE_HOME = "home"
 private const val ROUTE_CHAT = "chat/{peerId}"
+
+private enum class MainTab {
+    CHATS,
+    NETWORK
+}
 
 @Composable
 fun EtherApp(viewModel: EtherViewModel = viewModel()) {
@@ -77,6 +109,11 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
     val isWifiDirectScanning by viewModel.isWifiDirectScanning.collectAsStateWithLifecycle()
     val messagesByPeer by viewModel.messagesByPeer.collectAsStateWithLifecycle()
     val callState by viewModel.callState.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+
+    var currentTab by rememberSaveable { mutableStateOf(MainTab.CHATS) }
+    var showGlobalConnectDialog by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
 
     var pendingVoiceAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showMicDeniedDialog by remember { mutableStateOf(false) }
@@ -166,6 +203,19 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
         }
     }
 
+    fun openApkDownloadUrl(url: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            uiScope.launch {
+                snackbarHostState.showSnackbar("Не удалось открыть ссылку: $url")
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         viewModel.events.collect { msg ->
             snackbarHostState.showSnackbar(msg)
@@ -175,46 +225,254 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
     Box(modifier = Modifier.fillMaxSize()) {
         NavHost(
             navController = navController,
-            startDestination = ROUTE_PEERS
+            startDestination = ROUTE_HOME
         ) {
-            composable(ROUTE_PEERS) {
-                PeersScreen(
-                    localNode = localNode,
-                    meshVpnState = meshVpnState,
-                    peers = peers,
-                    wifiDirectPeers = wifiDirectPeers,
-                    isWifiDirectScanning = isWifiDirectScanning,
-                    onRescanPeers = viewModel::rescanPeers,
-                    onToggleMeshVpn = ::handleToggleMeshVpn,
-                    onRefreshGlobalCode = viewModel::refreshGlobalCode,
-                    onUpdateMeshPassphrase = viewModel::updateMeshPassphrase,
-                    onStartNearbyDirect = {
-                        runWithNearbyPermission {
-                            viewModel.startWifiDirectDiscovery()
+            composable(ROUTE_HOME) {
+                BackHandler(enabled = currentTab != MainTab.CHATS) {
+                    currentTab = MainTab.CHATS
+                }
+
+                val unreadTotal = remember(peers) { peers.sumOf { it.unreadCount } }
+
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val isWideScreen = maxWidth >= 720.dp
+
+                    if (isWideScreen) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .windowInsetsPadding(WindowInsets.safeDrawing)
+                        ) {
+                            NavigationRail(modifier = Modifier.fillMaxHeight()) {
+                                Spacer(modifier = Modifier.weight(1f))
+                                NavigationRailItem(
+                                    selected = currentTab == MainTab.CHATS,
+                                    onClick = { currentTab = MainTab.CHATS },
+                                    icon = {
+                                        BadgedBox(
+                                            badge = {
+                                                if (unreadTotal > 0) {
+                                                    Badge { Text(unreadTotal.toString()) }
+                                                }
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Chat,
+                                                contentDescription = stringResource(R.string.tab_chats)
+                                            )
+                                        }
+                                    },
+                                    label = { Text(stringResource(R.string.tab_chats)) },
+                                    modifier = Modifier.testTag("nav_chats_rail")
+                                )
+                                NavigationRailItem(
+                                    selected = currentTab == MainTab.NETWORK,
+                                    onClick = { currentTab = MainTab.NETWORK },
+                                    icon = {
+                                        BadgedBox(
+                                            badge = {
+                                                if (peers.isNotEmpty()) {
+                                                    Badge { Text(peers.size.toString()) }
+                                                }
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Hub,
+                                                contentDescription = stringResource(R.string.tab_network)
+                                            )
+                                        }
+                                    },
+                                    label = { Text(stringResource(R.string.tab_network)) },
+                                    modifier = Modifier.testTag("nav_network_rail")
+                                )
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+
+                            Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                                when (currentTab) {
+                                    MainTab.CHATS -> ChatsTabScreen(
+                                        peers = peers,
+                                        messagesByPeer = messagesByPeer,
+                                        updateState = updateState,
+                                        onOpenChat = { peerId ->
+                                            viewModel.openChatWithPeer(peerId)
+                                            navController.navigate("chat/${Uri.encode(peerId)}")
+                                        },
+                                        onStartCall = { peerId ->
+                                            runWithMicPermission {
+                                                viewModel.startVoiceCall(peerId)
+                                            }
+                                        },
+                                        onConnectByCode = { showGlobalConnectDialog = true },
+                                        onGoToNetworkTab = { currentTab = MainTab.NETWORK },
+                                        onOpenUpdateDialog = { showUpdateDialog = true },
+                                        onDownloadUpdate = ::openApkDownloadUrl,
+                                        onDismissUpdateBanner = viewModel::dismissUpdateBanner
+                                    )
+
+                                    MainTab.NETWORK -> PeersScreen(
+                                        localNode = localNode,
+                                        meshVpnState = meshVpnState,
+                                        peers = peers,
+                                        wifiDirectPeers = wifiDirectPeers,
+                                        isWifiDirectScanning = isWifiDirectScanning,
+                                        updateState = updateState,
+                                        onRescanPeers = viewModel::rescanPeers,
+                                        onToggleMeshVpn = ::handleToggleMeshVpn,
+                                        onRefreshGlobalCode = viewModel::refreshGlobalCode,
+                                        onUpdateMeshPassphrase = viewModel::updateMeshPassphrase,
+                                        onStartNearbyDirect = {
+                                            runWithNearbyPermission {
+                                                viewModel.startWifiDirectDiscovery()
+                                            }
+                                        },
+                                        onConnectNearbyDevice = { address ->
+                                            runWithNearbyPermission {
+                                                viewModel.connectWifiDirectPeer(address)
+                                            }
+                                        },
+                                        onConnectByCode = viewModel::connectByInviteCode,
+                                        onUpdateName = viewModel::updateDisplayName,
+                                        onOpenChat = { peerId ->
+                                            viewModel.openChatWithPeer(peerId)
+                                            navController.navigate("chat/${Uri.encode(peerId)}")
+                                        },
+                                        onStartCall = { peerId ->
+                                            runWithMicPermission {
+                                                viewModel.startVoiceCall(peerId)
+                                            }
+                                        },
+                                        onOpenUpdateDialog = { showUpdateDialog = true },
+                                        onDownloadUpdate = ::openApkDownloadUrl,
+                                        onDismissUpdateBanner = viewModel::dismissUpdateBanner,
+                                        onShowMessage = { message ->
+                                            uiScope.launch {
+                                                snackbarHostState.showSnackbar(message)
+                                            }
+                                        }
+                                    )
+                                }
+                            }
                         }
-                    },
-                    onConnectNearbyDevice = { address ->
-                        runWithNearbyPermission {
-                            viewModel.connectWifiDirectPeer(address)
-                        }
-                    },
-                    onConnectByCode = viewModel::connectByInviteCode,
-                    onUpdateName = viewModel::updateDisplayName,
-                    onOpenChat = { peerId ->
-                        viewModel.openChatWithPeer(peerId)
-                        navController.navigate("chat/${Uri.encode(peerId)}")
-                    },
-                    onStartCall = { peerId ->
-                        runWithMicPermission {
-                            viewModel.startVoiceCall(peerId)
-                        }
-                    },
-                    onShowMessage = { message ->
-                        uiScope.launch {
-                            snackbarHostState.showSnackbar(message)
+                    } else {
+                        Scaffold(
+                            contentWindowInsets = WindowInsets.safeDrawing,
+                            bottomBar = {
+                                NavigationBar(
+                                    windowInsets = WindowInsets.navigationBars
+                                ) {
+                                    NavigationBarItem(
+                                        selected = currentTab == MainTab.CHATS,
+                                        onClick = { currentTab = MainTab.CHATS },
+                                        icon = {
+                                            BadgedBox(
+                                                badge = {
+                                                    if (unreadTotal > 0) {
+                                                        Badge { Text(unreadTotal.toString()) }
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Filled.Chat,
+                                                    contentDescription = stringResource(R.string.tab_chats)
+                                                )
+                                            }
+                                        },
+                                        label = { Text(stringResource(R.string.tab_chats)) },
+                                        modifier = Modifier.testTag("nav_chats_tab")
+                                    )
+                                    NavigationBarItem(
+                                        selected = currentTab == MainTab.NETWORK,
+                                        onClick = { currentTab = MainTab.NETWORK },
+                                        icon = {
+                                            BadgedBox(
+                                                badge = {
+                                                    if (peers.isNotEmpty()) {
+                                                        Badge { Text(peers.size.toString()) }
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Hub,
+                                                    contentDescription = stringResource(R.string.tab_network)
+                                                )
+                                            }
+                                        },
+                                        label = { Text(stringResource(R.string.tab_network)) },
+                                        modifier = Modifier.testTag("nav_network_tab")
+                                    )
+                                }
+                            }
+                        ) { homePadding ->
+                            val tabContentPadding = PaddingValues(bottom = homePadding.calculateBottomPadding())
+                            when (currentTab) {
+                                MainTab.CHATS -> ChatsTabScreen(
+                                    peers = peers,
+                                    messagesByPeer = messagesByPeer,
+                                    updateState = updateState,
+                                    onOpenChat = { peerId ->
+                                        viewModel.openChatWithPeer(peerId)
+                                        navController.navigate("chat/${Uri.encode(peerId)}")
+                                    },
+                                    onStartCall = { peerId ->
+                                        runWithMicPermission {
+                                            viewModel.startVoiceCall(peerId)
+                                        }
+                                    },
+                                    onConnectByCode = { showGlobalConnectDialog = true },
+                                    onGoToNetworkTab = { currentTab = MainTab.NETWORK },
+                                    onOpenUpdateDialog = { showUpdateDialog = true },
+                                    onDownloadUpdate = ::openApkDownloadUrl,
+                                    onDismissUpdateBanner = viewModel::dismissUpdateBanner,
+                                    contentPadding = tabContentPadding
+                                )
+
+                                MainTab.NETWORK -> PeersScreen(
+                                    localNode = localNode,
+                                    meshVpnState = meshVpnState,
+                                    peers = peers,
+                                    wifiDirectPeers = wifiDirectPeers,
+                                    isWifiDirectScanning = isWifiDirectScanning,
+                                    updateState = updateState,
+                                    onRescanPeers = viewModel::rescanPeers,
+                                    onToggleMeshVpn = ::handleToggleMeshVpn,
+                                    onRefreshGlobalCode = viewModel::refreshGlobalCode,
+                                    onUpdateMeshPassphrase = viewModel::updateMeshPassphrase,
+                                    onStartNearbyDirect = {
+                                        runWithNearbyPermission {
+                                            viewModel.startWifiDirectDiscovery()
+                                        }
+                                    },
+                                    onConnectNearbyDevice = { address ->
+                                        runWithNearbyPermission {
+                                            viewModel.connectWifiDirectPeer(address)
+                                        }
+                                    },
+                                    onConnectByCode = viewModel::connectByInviteCode,
+                                    onUpdateName = viewModel::updateDisplayName,
+                                    onOpenChat = { peerId ->
+                                        viewModel.openChatWithPeer(peerId)
+                                        navController.navigate("chat/${Uri.encode(peerId)}")
+                                    },
+                                    onStartCall = { peerId ->
+                                        runWithMicPermission {
+                                            viewModel.startVoiceCall(peerId)
+                                        }
+                                    },
+                                    onOpenUpdateDialog = { showUpdateDialog = true },
+                                    onDownloadUpdate = ::openApkDownloadUrl,
+                                    onDismissUpdateBanner = viewModel::dismissUpdateBanner,
+                                    onShowMessage = { message ->
+                                        uiScope.launch {
+                                            snackbarHostState.showSnackbar(message)
+                                        }
+                                    },
+                                    contentPadding = tabContentPadding
+                                )
+                            }
                         }
                     }
-                )
+                }
             }
 
             composable(
@@ -262,7 +520,29 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 16.dp)
+                .padding(bottom = 84.dp)
+        )
+    }
+
+    if (showGlobalConnectDialog) {
+        ConnectByCodeDialog(
+            onDismiss = { showGlobalConnectDialog = false },
+            onConnect = { code ->
+                showGlobalConnectDialog = false
+                viewModel.connectByInviteCode(code)
+            }
+        )
+    }
+
+    if (showUpdateDialog) {
+        GitHubUpdateDialog(
+            updateState = updateState,
+            onDismiss = { showUpdateDialog = false },
+            onCheckUpdates = { repoInput -> viewModel.checkForGitHubUpdates(repoInput) },
+            onDownloadUpdate = { url ->
+                showUpdateDialog = false
+                openApkDownloadUrl(url)
+            }
         )
     }
 

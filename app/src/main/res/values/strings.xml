@@ -69,4 +69,22 @@
     <string name="mesh_passphrase_desc">Все участники с одинаковой фразой объединяются в общую зашифрованную AES-256 Mesh-VPN сеть.</string>
     <string name="mesh_passphrase_hint">Фраза или ключ сети</string>
     <string name="vpn_permission_denied">Системное разрешение на VPN не выдано</string>
+    <string name="tab_chats">Чаты</string>
+    <string name="tab_network">Сеть</string>
+    <string name="chats_screen_title">P2P-чаты</string>
+    <string name="chats_empty_title">Чаты появятся после подключения</string>
+    <string name="chats_empty_desc">В «Эфире» нет общего сервера: диалоги создаются сразу при появлении собеседника по Wi-Fi, Wi-Fi Direct или после ввода кода подключения (G-XXXXX-XXXXX).</string>
+    <string name="go_to_network_tab">Открыть вкладку «Сеть»</string>
+    <string name="start_first_message">Написать сообщение…</string>
+    <string name="updates_title">Обновление через GitHub</string>
+    <string name="updates_action_cd">Проверить обновления</string>
+    <string name="updates_available_banner">Доступна новая версия на GitHub</string>
+    <string name="updates_download_apk">Скачать APK</string>
+    <string name="updates_check_now">Проверить</string>
+    <string name="updates_checking">Проверяем релизы GitHub…</string>
+    <string name="updates_up_to_date">Установлена актуальная сборка</string>
+    <string name="updates_repo_label">Репозиторий GitHub (owner/repo или ссылка)</string>
+    <string name="updates_repo_hint">Например: user/ether-p2p</string>
+    <string name="updates_repo_missing">Укажите ваш GitHub-репозиторий (owner/repo), чтобы проверять новые APK.</string>
+    <string name="updates_later">Позже</string>
 </resources>

@@ -7,6 +7,8 @@ import com.example.model.PeerNode
 import com.example.p2p.DecodedCodeType
 import com.example.p2p.NetworkAddressHelper
 import com.example.p2p.NodeCodeCodec
+import com.example.update.GitHubReleaseInfo
+import com.example.update.GitHubUpdateChecker
 import com.example.vpn.MeshCrypto
 import com.example.vpn.StunClient
 import com.example.vpn.StunEndpoint
@@ -101,5 +103,48 @@ class ExampleUnitTest {
         assertEquals(PeerConnectionState.DISCOVERED, peer.connectionState)
         val call = CallState.Connected("c1", "peer-1", "Алиса", "10.77.1.2", 44000, 1000L)
         assertFalse(call.isMuted)
+    }
+
+    @Test
+    fun gitHubUpdaterParsesReposAndDetectsNewerBuilds() {
+        assertEquals("user/ether-p2p", GitHubUpdateChecker.normalizeRepoSlug("user/ether-p2p"))
+        assertEquals(
+            "user/ether-p2p",
+            GitHubUpdateChecker.normalizeRepoSlug("https://github.com/user/ether-p2p/releases")
+        )
+        assertNull(GitHubUpdateChecker.normalizeRepoSlug("invalid"))
+
+        assertEquals(14, GitHubUpdateChecker.extractBuildNumber("Эфир P2P · Сборка #14"))
+        assertTrue(GitHubUpdateChecker.isSemVerNewer("v1.0.2", "1.0"))
+        assertFalse(GitHubUpdateChecker.isSemVerNewer("v1.0.0", "1.0"))
+
+        val newerByBuild = GitHubReleaseInfo(
+            tagName = "latest-apk",
+            releaseTitle = "Эфир P2P · Сборка #5",
+            releaseNotes = "Сборка #5",
+            apkDownloadUrl = "https://example.com/app-debug.apk",
+            releaseHtmlUrl = "https://example.com",
+            buildNumber = 5,
+            updatedAtMs = 1_000_000L,
+            assetId = 99L
+        )
+        assertTrue(
+            GitHubUpdateChecker.isRemoteUpdateNewer(
+                remote = newerByBuild,
+                currentBuildNumber = 4,
+                currentBuildTimeMs = 1_000_000L,
+                installedTimeMs = 1_000_000L,
+                currentVersionName = "1.0"
+            )
+        )
+        assertFalse(
+            GitHubUpdateChecker.isRemoteUpdateNewer(
+                remote = newerByBuild,
+                currentBuildNumber = 5,
+                currentBuildTimeMs = 1_000_000L,
+                installedTimeMs = 1_000_000L,
+                currentVersionName = "1.0"
+            )
+        )
     }
 }

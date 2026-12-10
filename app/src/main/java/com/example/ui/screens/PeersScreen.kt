@@ -45,13 +45,16 @@ import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -94,6 +97,7 @@ import com.example.model.LocalNodeInfo
 import com.example.model.PeerConnectionState
 import com.example.model.PeerNode
 import com.example.model.WifiDirectPeer
+import com.example.update.GitHubUpdateState
 import com.example.vpn.MeshVpnState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -104,6 +108,7 @@ fun PeersScreen(
     peers: List<PeerNode>,
     wifiDirectPeers: List<WifiDirectPeer>,
     isWifiDirectScanning: Boolean,
+    updateState: GitHubUpdateState,
     onRescanPeers: () -> Unit,
     onToggleMeshVpn: (Boolean) -> Unit,
     onRefreshGlobalCode: () -> Unit,
@@ -114,7 +119,11 @@ fun PeersScreen(
     onUpdateName: (String) -> Unit,
     onOpenChat: (String) -> Unit,
     onStartCall: (String) -> Unit,
-    onShowMessage: (String) -> Unit
+    onOpenUpdateDialog: () -> Unit,
+    onDownloadUpdate: (String) -> Unit,
+    onDismissUpdateBanner: () -> Unit,
+    onShowMessage: (String) -> Unit,
+    contentPadding: PaddingValues = PaddingValues(0.dp)
 ) {
     var showConnectDialog by remember { mutableStateOf(false) }
     var showEditNameDialog by remember { mutableStateOf(false) }
@@ -122,7 +131,7 @@ fun PeersScreen(
     val clipboardManager = LocalClipboardManager.current
 
     Scaffold(
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = {
@@ -151,6 +160,25 @@ fun PeersScreen(
                 },
                 actions = {
                     IconButton(
+                        onClick = onOpenUpdateDialog,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("network_update_button")
+                    ) {
+                        BadgedBox(
+                            badge = {
+                                if (updateState.availableUpdate != null) {
+                                    Badge(containerColor = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SystemUpdate,
+                                contentDescription = stringResource(R.string.updates_action_cd)
+                            )
+                        }
+                    }
+                    IconButton(
                         onClick = onRescanPeers,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
@@ -172,6 +200,7 @@ fun PeersScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .padding(contentPadding)
         ) {
             val isWideScreen = maxWidth >= 720.dp
 
@@ -242,6 +271,17 @@ fun PeersScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    val update = updateState.availableUpdate
+                    if (update != null && !updateState.isDismissed) {
+                        item(key = "update_banner_compact") {
+                            GitHubUpdateBanner(
+                                versionLabel = update.displayVersion,
+                                onDownload = { onDownloadUpdate(update.apkDownloadUrl) },
+                                onDismiss = onDismissUpdateBanner
+                            )
+                        }
+                    }
+
                     item {
                         MeshVpnControlCard(
                             meshVpnState = meshVpnState,
@@ -1172,7 +1212,7 @@ private fun EmptyPeersState(
 }
 
 @Composable
-private fun ConnectByCodeDialog(
+fun ConnectByCodeDialog(
     onDismiss: () -> Unit,
     onConnect: (String) -> Unit
 ) {
@@ -1296,6 +1336,142 @@ private fun MeshPassphraseDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text(stringResource(R.string.cancel_action))
+            }
+        }
+    )
+}
+
+@Composable
+fun GitHubUpdateDialog(
+    updateState: GitHubUpdateState,
+    onDismiss: () -> Unit,
+    onCheckUpdates: (String) -> Unit,
+    onDownloadUpdate: (String) -> Unit
+) {
+    var repoInput by remember(updateState.repoSlug) { mutableStateOf(updateState.repoSlug) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(text = stringResource(R.string.updates_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                val buildInfo = if (updateState.currentBuildNumber > 0) {
+                    "Текущая версия: ${updateState.currentVersionName} · Сборка #${updateState.currentBuildNumber}"
+                } else {
+                    "Текущая версия: ${updateState.currentVersionName}"
+                }
+                Text(
+                    text = buildInfo,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = repoInput,
+                    onValueChange = { repoInput = it.take(120) },
+                    label = { Text(stringResource(R.string.updates_repo_label)) },
+                    placeholder = { Text(stringResource(R.string.updates_repo_hint)) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("github_repo_input")
+                )
+
+                when {
+                    updateState.isChecking -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = stringResource(R.string.updates_checking),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                    updateState.availableUpdate != null -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "${stringResource(R.string.updates_available_banner)}: ${updateState.availableUpdate.displayVersion}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                if (updateState.availableUpdate.releaseNotes.isNotBlank()) {
+                                    Text(
+                                        text = updateState.availableUpdate.releaseNotes,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    updateState.errorMessage != null -> {
+                        Text(
+                            text = updateState.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    updateState.upToDateChecked -> {
+                        Text(
+                            text = stringResource(R.string.updates_up_to_date),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    updateState.repoSlug.isBlank() -> {
+                        Text(
+                            text = stringResource(R.string.updates_repo_missing),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (updateState.availableUpdate != null) {
+                Button(
+                    onClick = { onDownloadUpdate(updateState.availableUpdate.apkDownloadUrl) },
+                    modifier = Modifier.testTag("download_apk_button")
+                ) {
+                    Text(stringResource(R.string.updates_download_apk))
+                }
+            } else {
+                Button(
+                    onClick = { onCheckUpdates(repoInput) },
+                    enabled = repoInput.isNotBlank() && !updateState.isChecking,
+                    modifier = Modifier.testTag("check_updates_button")
+                ) {
+                    Text(stringResource(R.string.updates_check_now))
+                }
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (updateState.availableUpdate != null) {
+                    TextButton(
+                        onClick = { onCheckUpdates(repoInput) },
+                        enabled = repoInput.isNotBlank() && !updateState.isChecking
+                    ) {
+                        Text(stringResource(R.string.updates_check_now))
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.updates_later))
+                }
             }
         }
     )

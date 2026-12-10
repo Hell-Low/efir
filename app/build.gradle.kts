@@ -20,6 +20,14 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val githubRepo = (project.findProperty("etherGithubRepo") as? String ?: "")
+      .replace("\"", "")
+    val githubBuildNum = (project.findProperty("etherBuildNumber") as? String)?.toIntOrNull() ?: 0
+    val buildTimeMs = (project.findProperty("etherBuildTimeMs") as? String)?.toLongOrNull() ?: 0L
+    buildConfigField("String", "GITHUB_REPO", "\"$githubRepo\"")
+    buildConfigField("int", "GITHUB_BUILD_NUMBER", "$githubBuildNum")
+    buildConfigField("long", "GITHUB_BUILD_TIME_MS", "${buildTimeMs}L")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

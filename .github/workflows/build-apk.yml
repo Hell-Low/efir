@@ -48,11 +48,13 @@ jobs:
 
       - name: Build Debug APK
         run: |
+          BUILD_TIME_MS=$(($(date +%s) * 1000))
+          GRADLE_PROPS="-PetherGithubRepo=${{ github.repository }} -PetherBuildNumber=${{ github.run_number }} -PetherBuildTimeMs=${BUILD_TIME_MS}"
           if [ -f ./gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x ./gradlew
-            ./gradlew :app:assembleDebug --no-daemon --stacktrace
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace $GRADLE_PROPS
           else
-            gradle :app:assembleDebug --no-daemon --stacktrace
+            gradle :app:assembleDebug --no-daemon --stacktrace $GRADLE_PROPS
           fi
 
       - name: Upload APK Artifact
@@ -67,6 +69,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view latest-apk >/dev/null 2>&1 || \
-            gh release create latest-apk --title "Эфир P2P (Debug APK)" --notes "Автоматическая сборка APK"
+          NOTES="Сборка #${{ github.run_number }} (${{ github.sha }})"
+          if gh release view latest-apk >/dev/null 2>&1; then
+            gh release edit latest-apk --title "Эфир P2P · Сборка #${{ github.run_number }}" --notes "$NOTES"
+          else
+            gh release create latest-apk --title "Эфир P2P · Сборка #${{ github.run_number }}" --notes "$NOTES"
+          fi
           gh release upload latest-apk app/build/outputs/apk/debug/app-debug.apk --clobber
