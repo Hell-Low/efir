@@ -15,7 +15,9 @@ enum class MessageMediaType {
     TEXT,
     IMAGE,
     GIF,
-    VIDEO
+    VIDEO,
+    AUDIO,
+    FILE
 }
 
 data class LocalNodeInfo(
@@ -61,6 +63,26 @@ data class PeerNode(
     val unreadCount: Int = 0
 )
 
+data class GroupRoom(
+    val roomId: String,
+    val name: String,
+    val memberIds: List<String>,
+    val createdAt: Long = System.currentTimeMillis(),
+    val unreadCount: Int = 0
+) {
+    val conversationId: String
+        get() = "$GROUP_CONVERSATION_PREFIX$roomId"
+
+    companion object {
+        const val GROUP_CONVERSATION_PREFIX = "group:"
+        fun isGroupConversation(peerOrConvId: String): Boolean =
+            peerOrConvId.startsWith(GROUP_CONVERSATION_PREFIX)
+
+        fun extractRoomId(convId: String): String =
+            convId.removePrefix(GROUP_CONVERSATION_PREFIX)
+    }
+}
+
 data class ChatMessage(
     val id: String,
     val peerId: String,
@@ -74,7 +96,8 @@ data class ChatMessage(
     val mediaLocalPath: String? = null,
     val mediaMimeType: String? = null,
     val mediaFileName: String? = null,
-    val mediaSizeBytes: Long = 0L
+    val mediaSizeBytes: Long = 0L,
+    val mediaDurationMs: Long = 0L
 )
 
 sealed class CallState {
@@ -84,7 +107,8 @@ sealed class CallState {
         val callId: String,
         val peerId: String,
         val peerName: String,
-        val peerHost: String
+        val peerHost: String,
+        val isVideoCall: Boolean = false
     ) : CallState()
 
     data class Incoming(
@@ -92,7 +116,8 @@ sealed class CallState {
         val peerId: String,
         val peerName: String,
         val peerHost: String,
-        val remoteUdpPort: Int
+        val remoteUdpPort: Int,
+        val isVideoCall: Boolean = false
     ) : CallState()
 
     data class Connected(
@@ -102,6 +127,8 @@ sealed class CallState {
         val peerHost: String,
         val remoteUdpPort: Int,
         val startedAtMillis: Long,
+        val isVideoCall: Boolean = false,
+        val isCameraOn: Boolean = false,
         val isMuted: Boolean = false,
         val isSpeakerOn: Boolean = false,
         val localAudioLevel: Float = 0f,
@@ -132,7 +159,8 @@ sealed class P2pPacket {
         val senderId: String,
         val senderName: String,
         val text: String,
-        val timestamp: Long
+        val timestamp: Long,
+        val roomId: String = ""
     ) : P2pPacket() {
         override fun toJsonString(): String = JSONObject().apply {
             put("type", TYPE_TEXT)
@@ -141,6 +169,7 @@ sealed class P2pPacket {
             put("senderName", senderName)
             put("text", text)
             put("timestamp", timestamp)
+            if (roomId.isNotBlank()) put("roomId", roomId)
         }.toString()
     }
 
@@ -155,7 +184,9 @@ sealed class P2pPacket {
         val totalBytes: Long,
         val totalChunks: Int,
         val timestamp: Long,
-        val caption: String = ""
+        val caption: String = "",
+        val durationMs: Long = 0L,
+        val roomId: String = ""
     ) : P2pPacket() {
         override fun toJsonString(): String = JSONObject().apply {
             put("type", TYPE_MEDIA_INIT)
@@ -170,6 +201,8 @@ sealed class P2pPacket {
             put("totalChunks", totalChunks)
             put("timestamp", timestamp)
             put("caption", caption)
+            put("durationMs", durationMs)
+            if (roomId.isNotBlank()) put("roomId", roomId)
         }.toString()
     }
 
@@ -183,6 +216,25 @@ sealed class P2pPacket {
             put("transferId", transferId)
             put("chunkIndex", chunkIndex)
             put("dataBase64", dataBase64)
+        }.toString()
+    }
+
+    data class GroupInvite(
+        val roomId: String,
+        val roomName: String,
+        val memberIds: List<String>,
+        val creatorId: String,
+        val creatorName: String,
+        val createdAt: Long
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_GROUP_INVITE)
+            put("roomId", roomId)
+            put("roomName", roomName)
+            put("memberIds", JSONArray(memberIds))
+            put("creatorId", creatorId)
+            put("creatorName", creatorName)
+            put("createdAt", createdAt)
         }.toString()
     }
 
@@ -210,7 +262,8 @@ sealed class P2pPacket {
         val callId: String,
         val callerId: String,
         val callerName: String,
-        val udpPort: Int
+        val udpPort: Int,
+        val isVideo: Boolean = false
     ) : P2pPacket() {
         override fun toJsonString(): String = JSONObject().apply {
             put("type", TYPE_CALL_INVITE)
@@ -218,17 +271,20 @@ sealed class P2pPacket {
             put("callerId", callerId)
             put("callerName", callerName)
             put("udpPort", udpPort)
+            put("isVideo", isVideo)
         }.toString()
     }
 
     data class CallAccept(
         val callId: String,
-        val udpPort: Int
+        val udpPort: Int,
+        val isVideo: Boolean = false
     ) : P2pPacket() {
         override fun toJsonString(): String = JSONObject().apply {
             put("type", TYPE_CALL_ACCEPT)
             put("callId", callId)
             put("udpPort", udpPort)
+            put("isVideo", isVideo)
         }.toString()
     }
 
@@ -290,6 +346,7 @@ sealed class P2pPacket {
         const val TYPE_TEXT = "TEXT"
         const val TYPE_MEDIA_INIT = "MEDIA_INIT"
         const val TYPE_MEDIA_CHUNK = "MEDIA_CHUNK"
+        const val TYPE_GROUP_INVITE = "GROUP_INVITE"
         const val TYPE_ACK = "ACK"
         const val TYPE_TYPING = "TYPING"
         const val TYPE_CALL_INVITE = "CALL_INVITE"
@@ -314,12 +371,13 @@ sealed class P2pPacket {
                         senderId = json.getString("senderId"),
                         senderName = json.optString("senderName", "Узел"),
                         text = json.getString("text"),
-                        timestamp = json.optLong("timestamp", System.currentTimeMillis())
+                        timestamp = json.optLong("timestamp", System.currentTimeMillis()),
+                        roomId = json.optString("roomId", "")
                     )
                     TYPE_MEDIA_INIT -> {
                         val parsedMedia = runCatching {
                             MessageMediaType.valueOf(json.optString("mediaType", "IMAGE"))
-                        }.getOrDefault(MessageMediaType.IMAGE)
+                        }.getOrDefault(MessageMediaType.FILE)
                         MediaInit(
                             messageId = json.getString("messageId"),
                             transferId = json.getString("transferId"),
@@ -327,11 +385,13 @@ sealed class P2pPacket {
                             senderName = json.optString("senderName", "Узел"),
                             mediaType = parsedMedia,
                             mimeType = json.optString("mimeType", "application/octet-stream"),
-                            fileName = json.optString("fileName", "media"),
+                            fileName = json.optString("fileName", "file"),
                             totalBytes = json.optLong("totalBytes", 0L),
                             totalChunks = json.optInt("totalChunks", 0),
                             timestamp = json.optLong("timestamp", System.currentTimeMillis()),
-                            caption = json.optString("caption", "")
+                            caption = json.optString("caption", ""),
+                            durationMs = json.optLong("durationMs", 0L),
+                            roomId = json.optString("roomId", "")
                         )
                     }
                     TYPE_MEDIA_CHUNK -> MediaChunk(
@@ -339,6 +399,23 @@ sealed class P2pPacket {
                         chunkIndex = json.getInt("chunkIndex"),
                         dataBase64 = json.getString("dataBase64")
                     )
+                    TYPE_GROUP_INVITE -> {
+                        val arr = json.optJSONArray("memberIds") ?: JSONArray()
+                        val members = buildList {
+                            for (i in 0 until arr.length()) {
+                                val m = arr.optString(i)
+                                if (m.isNotBlank()) add(m)
+                            }
+                        }
+                        GroupInvite(
+                            roomId = json.getString("roomId"),
+                            roomName = json.optString("roomName", "Группа"),
+                            memberIds = members,
+                            creatorId = json.getString("creatorId"),
+                            creatorName = json.optString("creatorName", "Узел"),
+                            createdAt = json.optLong("createdAt", System.currentTimeMillis())
+                        )
+                    }
                     TYPE_ACK -> DeliveryAck(
                         messageId = json.getString("messageId")
                     )
@@ -350,11 +427,13 @@ sealed class P2pPacket {
                         callId = json.getString("callId"),
                         callerId = json.getString("callerId"),
                         callerName = json.optString("callerName", "Узел"),
-                        udpPort = json.getInt("udpPort")
+                        udpPort = json.getInt("udpPort"),
+                        isVideo = json.optBoolean("isVideo", false)
                     )
                     TYPE_CALL_ACCEPT -> CallAccept(
                         callId = json.getString("callId"),
-                        udpPort = json.getInt("udpPort")
+                        udpPort = json.getInt("udpPort"),
+                        isVideo = json.optBoolean("isVideo", false)
                     )
                     TYPE_CALL_REJECT -> CallReject(
                         callId = json.getString("callId")

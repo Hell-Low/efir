@@ -1,15 +1,18 @@
 package com.example.ui
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.model.CallState
 import com.example.model.ChatMessage
+import com.example.model.GroupRoom
 import com.example.model.LocalNodeInfo
 import com.example.model.PeerNode
 import com.example.model.WifiDirectPeer
+import com.example.p2p.EtherNodeForegroundService
 import com.example.p2p.P2pNodeEngine
 import com.example.update.GitHubUpdateChecker
 import com.example.update.GitHubUpdateState
@@ -21,19 +24,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 
 class EtherViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val nodeEngine = P2pNodeEngine(application)
+    private val nodeEngine = P2pNodeEngine.getInstance(application)
 
     val localNode: StateFlow<LocalNodeInfo> = nodeEngine.localNode
     val peers: StateFlow<List<PeerNode>> = nodeEngine.peers
+    val groups: StateFlow<List<GroupRoom>> = nodeEngine.groups
     val wifiDirectPeers: StateFlow<List<WifiDirectPeer>> = nodeEngine.wifiDirectPeers
     val isWifiDirectScanning: StateFlow<Boolean> = nodeEngine.isWifiDirectScanning
     val meshVpnState: StateFlow<MeshVpnState> = nodeEngine.meshVpnState
     val messagesByPeer: StateFlow<Map<String, List<ChatMessage>>> = nodeEngine.messagesByPeer
     val callState: StateFlow<CallState> = nodeEngine.callState
+    val remoteVideoFrame: StateFlow<Bitmap?> = nodeEngine.remoteVideoFrame
     val events: SharedFlow<String> = nodeEngine.events
+    val isBackgroundServiceRunning: StateFlow<Boolean> = EtherNodeForegroundService.serviceRunningFlow
 
     private val _updateState = MutableStateFlow(
         GitHubUpdateState(
@@ -138,21 +145,36 @@ class EtherViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connectByInviteCode(codeInput: String) = nodeEngine.connectByInviteCode(codeInput)
 
-    fun openChatWithPeer(peerId: String) {
-        nodeEngine.markPeerRead(peerId)
-        nodeEngine.ensurePeerConnected(peerId)
+    fun openChatWithPeer(conversationId: String) {
+        nodeEngine.markPeerRead(conversationId)
+        if (!GroupRoom.isGroupConversation(conversationId)) {
+            nodeEngine.ensurePeerConnected(conversationId)
+        }
     }
 
-    fun markPeerRead(peerId: String) = nodeEngine.markPeerRead(peerId)
+    fun markPeerRead(conversationId: String) = nodeEngine.markPeerRead(conversationId)
 
-    fun sendTextMessage(peerId: String, text: String) = nodeEngine.sendTextMessage(peerId, text)
+    fun createGroupRoom(name: String, memberPeerIds: List<String>): GroupRoom? =
+        nodeEngine.createGroupRoom(name, memberPeerIds)
 
-    fun sendMediaMessage(peerId: String, uri: Uri, caption: String = "") =
-        nodeEngine.sendMediaMessage(peerId, uri, caption)
+    fun sendTextMessage(conversationId: String, text: String) =
+        nodeEngine.sendTextMessage(conversationId, text)
 
-    fun sendTyping(peerId: String, isTyping: Boolean) = nodeEngine.sendTyping(peerId, isTyping)
+    fun sendMediaMessage(
+        conversationId: String,
+        uri: Uri,
+        forceDocumentMode: Boolean = false,
+        caption: String = ""
+    ) = nodeEngine.sendMediaMessage(conversationId, uri, forceDocumentMode, caption)
 
-    fun startVoiceCall(peerId: String) = nodeEngine.startVoiceCall(peerId)
+    fun sendVoiceMessage(conversationId: String, file: File, durationMs: Long) =
+        nodeEngine.sendVoiceMessage(conversationId, file, durationMs)
+
+    fun sendTyping(conversationId: String, isTyping: Boolean) =
+        nodeEngine.sendTyping(conversationId, isTyping)
+
+    fun startVoiceCall(peerId: String, isVideo: Boolean = false) =
+        nodeEngine.startVoiceCall(peerId, isVideo)
 
     fun acceptIncomingCall() = nodeEngine.acceptIncomingCall()
 
@@ -164,8 +186,14 @@ class EtherViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleSpeaker() = nodeEngine.toggleSpeaker()
 
+    fun toggleCallCamera() = nodeEngine.toggleCallCamera()
+
+    fun sendVideoFrameJpeg(jpegBytes: ByteArray) = nodeEngine.sendVideoFrameJpeg(jpegBytes)
+
     override fun onCleared() {
         super.onCleared()
-        nodeEngine.shutdown()
+        if (!EtherNodeForegroundService.isServiceRunning) {
+            nodeEngine.shutdown()
+        }
     }
 }

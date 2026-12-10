@@ -1,11 +1,14 @@
 package com.example.p2p
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
 import com.example.audio.VoiceCallEngine
+import com.example.data.LocalChatRepository
 import com.example.model.CallState
 import com.example.model.ChatMessage
+import com.example.model.GroupRoom
 import com.example.model.LocalNodeInfo
 import com.example.model.MeshGossipEntry
 import com.example.model.MessageMediaType
@@ -17,6 +20,7 @@ import com.example.vpn.MeshCrypto
 import com.example.vpn.MeshTunnelEngine
 import com.example.vpn.MeshTunnelPeer
 import com.example.vpn.MeshVpnState
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,6 +50,7 @@ class P2pNodeEngine(context: Context) {
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val repository = LocalChatRepository(appContext)
 
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val nodeId: String = prefs.getString(KEY_NODE_ID, null)
@@ -71,6 +76,9 @@ class P2pNodeEngine(context: Context) {
 
     private val _peers = MutableStateFlow<List<PeerNode>>(emptyList())
     val peers: StateFlow<List<PeerNode>> = _peers.asStateFlow()
+
+    private val _groups = MutableStateFlow<List<GroupRoom>>(emptyList())
+    val groups: StateFlow<List<GroupRoom>> = _groups.asStateFlow()
 
     private val _messagesByPeer = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
     val messagesByPeer: StateFlow<Map<String, List<ChatMessage>>> = _messagesByPeer.asStateFlow()
@@ -109,6 +117,8 @@ class P2pNodeEngine(context: Context) {
         }
     )
 
+    val remoteVideoFrame: StateFlow<Bitmap?> = voiceCallEngine.remoteVideoFrame
+
     private val discoveryManager = P2pDiscoveryManager(
         context = appContext,
         scope = scope,
@@ -129,7 +139,41 @@ class P2pNodeEngine(context: Context) {
     @Volatile
     private var isStarted = false
 
+    @Volatile
+    private var historyHydrated = false
+
     fun startNode() {
+        if (!historyHydrated) {
+            historyHydrated = true
+            scope.launch {
+                val savedMessages = repository.loadInitialMessagesByPeer()
+                if (savedMessages.isNotEmpty()) {
+                    _messagesByPeer.update { current ->
+                        val merged = savedMessages.toMutableMap()
+                        current.forEach { (convId, liveList) ->
+                            val base = merged[convId].orEmpty()
+                            val combined = (base + liveList).distinctBy { it.id }.sortedBy { it.timestamp }
+                            merged[convId] = combined
+                        }
+                        merged
+                    }
+                }
+                val savedGroups = repository.loadSavedGroups()
+                if (savedGroups.isNotEmpty()) {
+                    _groups.update { current ->
+                        (current + savedGroups).distinctBy { it.roomId }
+                    }
+                }
+                val savedPeers = repository.loadSavedPeers()
+                if (savedPeers.isNotEmpty()) {
+                    _peers.update { current ->
+                        val liveIds = current.map { it.id }.toSet()
+                        current + savedPeers.filter { it.id !in liveIds }
+                    }
+                }
+            }
+        }
+
         if (isStarted) return
         isStarted = true
 
@@ -367,22 +411,67 @@ class P2pNodeEngine(context: Context) {
         }
     }
 
-    fun markPeerRead(peerId: String) {
-        _peers.update { list ->
-            list.map { if (it.id == peerId) it.copy(unreadCount = 0) else it }
+    fun markPeerRead(conversationId: String) {
+        if (GroupRoom.isGroupConversation(conversationId)) {
+            val roomId = GroupRoom.extractRoomId(conversationId)
+            _groups.update { list ->
+                list.map { if (it.roomId == roomId) it.copy(unreadCount = 0) else it }
+            }
+        } else {
+            _peers.update { list ->
+                list.map { if (it.id == conversationId) it.copy(unreadCount = 0) else it }
+            }
         }
     }
 
-    fun sendTextMessage(peerId: String, text: String) {
+    fun createGroupRoom(name: String, memberPeerIds: List<String>): GroupRoom? {
+        val cleanName = name.trim().take(40)
+        val distinctMembers = (memberPeerIds + nodeId).distinct()
+        if (cleanName.isEmpty() || distinctMembers.size < 2) {
+            _events.tryEmit("Укажите название и выберите хотя бы 1 участника")
+            return null
+        }
+
+        val room = GroupRoom(
+            roomId = UUID.randomUUID().toString(),
+            name = cleanName,
+            memberIds = distinctMembers,
+            createdAt = System.currentTimeMillis()
+        )
+        upsertGroupRoom(room)
+
+        val me = _localNode.value
+        val invite = P2pPacket.GroupInvite(
+            roomId = room.roomId,
+            roomName = room.name,
+            memberIds = room.memberIds,
+            creatorId = me.nodeId,
+            creatorName = me.displayName,
+            createdAt = room.createdAt
+        )
+        scope.launch {
+            room.memberIds.filter { it != nodeId }.forEach { targetId ->
+                sendPacketToPeer(targetId, invite)
+            }
+        }
+        return room
+    }
+
+    fun sendTextMessage(conversationId: String, text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         val me = _localNode.value
         val msgId = UUID.randomUUID().toString()
         val timestamp = System.currentTimeMillis()
+        val roomId = if (GroupRoom.isGroupConversation(conversationId)) {
+            GroupRoom.extractRoomId(conversationId)
+        } else {
+            ""
+        }
 
         val localMsg = ChatMessage(
             id = msgId,
-            peerId = peerId,
+            peerId = conversationId,
             senderId = me.nodeId,
             senderName = me.displayName,
             text = trimmed,
@@ -390,7 +479,7 @@ class P2pNodeEngine(context: Context) {
             isFromMe = true,
             delivered = false
         )
-        appendMessage(peerId, localMsg)
+        appendMessage(conversationId, localMsg)
 
         scope.launch {
             val packet = P2pPacket.TextMessage(
@@ -398,94 +487,168 @@ class P2pNodeEngine(context: Context) {
                 senderId = me.nodeId,
                 senderName = me.displayName,
                 text = trimmed,
-                timestamp = timestamp
+                timestamp = timestamp,
+                roomId = roomId
             )
-            if (!sendPacketToPeer(peerId, packet)) {
+            if (roomId.isNotBlank()) {
+                val targets = resolveGroupTargets(roomId)
+                var deliveredAny = false
+                targets.forEach { targetId ->
+                    if (sendPacketToPeer(targetId, packet)) deliveredAny = true
+                }
+                if (deliveredAny) markMessageDelivered(conversationId, msgId)
+                else _events.tryEmit("Участники группы сейчас не в сети")
+            } else if (!sendPacketToPeer(conversationId, packet)) {
                 _events.tryEmit("Нет активного маршрута к узлу")
             }
         }
     }
 
-    fun sendMediaMessage(peerId: String, uri: Uri, caption: String = "") {
+    fun sendMediaMessage(
+        conversationId: String,
+        uri: Uri,
+        forceDocumentMode: Boolean = false,
+        caption: String = ""
+    ) {
         scope.launch {
-            when (val prepared = MediaTransferHelper.prepareOutgoingMedia(appContext, uri)) {
+            when (val prepared = MediaTransferHelper.prepareOutgoingMedia(appContext, uri, forceDocumentMode)) {
                 is MediaPrepareResult.TooLarge -> {
-                    _events.tryEmit("Файл слишком большой для P2P-передачи (максимум 20 МБ)")
+                    _events.tryEmit("Файл слишком большой для P2P-передачи (максимум 25 МБ)")
                 }
                 is MediaPrepareResult.Failed -> {
                     _events.tryEmit("Не удалось прочитать выбранный файл")
                 }
                 is MediaPrepareResult.Ready -> {
-                    val att = prepared.attachment
-                    val me = _localNode.value
-                    val msgId = UUID.randomUUID().toString()
-                    val transferId = UUID.randomUUID().toString()
-                    val timestamp = System.currentTimeMillis()
-
-                    val localMsg = ChatMessage(
-                        id = msgId,
-                        peerId = peerId,
-                        senderId = me.nodeId,
-                        senderName = me.displayName,
-                        text = caption.trim(),
-                        timestamp = timestamp,
-                        isFromMe = true,
-                        delivered = false,
-                        mediaType = att.mediaType,
-                        mediaLocalPath = att.localFile.absolutePath,
-                        mediaMimeType = att.mimeType,
-                        mediaFileName = att.fileName,
-                        mediaSizeBytes = att.bytes.size.toLong()
-                    )
-                    appendMessage(peerId, localMsg)
-
-                    val chunkSize = MediaTransferHelper.CHUNK_SIZE_BYTES
-                    val totalChunks = maxOf(1, (att.bytes.size + chunkSize - 1) / chunkSize)
-                    val initPacket = P2pPacket.MediaInit(
-                        messageId = msgId,
-                        transferId = transferId,
-                        senderId = me.nodeId,
-                        senderName = me.displayName,
-                        mediaType = att.mediaType,
-                        mimeType = att.mimeType,
-                        fileName = att.fileName,
-                        totalBytes = att.bytes.size.toLong(),
-                        totalChunks = totalChunks,
-                        timestamp = timestamp,
-                        caption = caption.trim()
-                    )
-                    if (!sendPacketToPeer(peerId, initPacket)) {
-                        _events.tryEmit("Нет активного маршрута к узлу")
-                        return@launch
-                    }
-
-                    var offset = 0
-                    for (idx in 0 until totalChunks) {
-                        val len = minOf(chunkSize, att.bytes.size - offset)
-                        val chunkB64 = if (len > 0) {
-                            MediaTransferHelper.encodeChunk(att.bytes, offset, len)
-                        } else {
-                            ""
-                        }
-                        offset += len
-                        if (!sendPacketToPeer(peerId, P2pPacket.MediaChunk(transferId, idx, chunkB64))) {
-                            _events.tryEmit("Передача файла прервана")
-                            return@launch
-                        }
-                        if (totalChunks > 1) delay(4L)
-                    }
+                    dispatchPreparedAttachment(conversationId, prepared.attachment, caption)
                 }
             }
         }
     }
 
-    fun sendTyping(peerId: String, isTyping: Boolean) {
+    fun sendVoiceMessage(conversationId: String, file: File, durationMs: Long) {
         scope.launch {
-            sendPacketToPeer(peerId, P2pPacket.Typing(senderId = nodeId, isTyping = isTyping))
+            when (val prepared = MediaTransferHelper.prepareVoiceAttachment(file, durationMs)) {
+                is MediaPrepareResult.Ready -> {
+                    dispatchPreparedAttachment(conversationId, prepared.attachment, "")
+                }
+                is MediaPrepareResult.TooLarge -> {
+                    _events.tryEmit("Голосовое сообщение слишком большое")
+                }
+                is MediaPrepareResult.Failed -> {
+                    _events.tryEmit("Не удалось сохранить голосовое сообщение")
+                }
+            }
         }
     }
 
-    fun startVoiceCall(peerId: String) {
+    private suspend fun dispatchPreparedAttachment(
+        conversationId: String,
+        att: PreparedMediaAttachment,
+        caption: String
+    ) {
+        val me = _localNode.value
+        val msgId = UUID.randomUUID().toString()
+        val transferId = UUID.randomUUID().toString()
+        val timestamp = System.currentTimeMillis()
+        val roomId = if (GroupRoom.isGroupConversation(conversationId)) {
+            GroupRoom.extractRoomId(conversationId)
+        } else {
+            ""
+        }
+
+        val localMsg = ChatMessage(
+            id = msgId,
+            peerId = conversationId,
+            senderId = me.nodeId,
+            senderName = me.displayName,
+            text = caption.trim(),
+            timestamp = timestamp,
+            isFromMe = true,
+            delivered = false,
+            mediaType = att.mediaType,
+            mediaLocalPath = att.localFile.absolutePath,
+            mediaMimeType = att.mimeType,
+            mediaFileName = att.fileName,
+            mediaSizeBytes = att.bytes.size.toLong(),
+            mediaDurationMs = att.durationMs
+        )
+        appendMessage(conversationId, localMsg)
+
+        val targets = if (roomId.isNotBlank()) {
+            resolveGroupTargets(roomId)
+        } else {
+            listOf(conversationId)
+        }
+        if (targets.isEmpty()) {
+            _events.tryEmit("Нет участников в сети для доставки")
+            return
+        }
+
+        val chunkSize = MediaTransferHelper.CHUNK_SIZE_BYTES
+        val totalChunks = maxOf(1, (att.bytes.size + chunkSize - 1) / chunkSize)
+        val initPacket = P2pPacket.MediaInit(
+            messageId = msgId,
+            transferId = transferId,
+            senderId = me.nodeId,
+            senderName = me.displayName,
+            mediaType = att.mediaType,
+            mimeType = att.mimeType,
+            fileName = att.fileName,
+            totalBytes = att.bytes.size.toLong(),
+            totalChunks = totalChunks,
+            timestamp = timestamp,
+            caption = caption.trim(),
+            durationMs = att.durationMs,
+            roomId = roomId
+        )
+
+        var sentInit = false
+        targets.forEach { targetId ->
+            if (sendPacketToPeer(targetId, initPacket)) sentInit = true
+        }
+        if (!sentInit) {
+            _events.tryEmit("Нет активного маршрута к узлу")
+            return
+        }
+
+        var offset = 0
+        for (idx in 0 until totalChunks) {
+            val len = minOf(chunkSize, att.bytes.size - offset)
+            val chunkB64 = if (len > 0) {
+                MediaTransferHelper.encodeChunk(att.bytes, offset, len)
+            } else {
+                ""
+            }
+            offset += len
+            val chunkPkt = P2pPacket.MediaChunk(transferId, idx, chunkB64)
+            targets.forEach { targetId ->
+                sendPacketToPeer(targetId, chunkPkt)
+            }
+            if (totalChunks > 1) delay(4L)
+        }
+        if (roomId.isNotBlank()) {
+            markMessageDelivered(conversationId, msgId)
+        }
+    }
+
+    private fun resolveGroupTargets(roomId: String): List<String> {
+        val room = _groups.value.firstOrNull { it.roomId == roomId }
+        val explicit = room?.memberIds.orEmpty().filter { it != nodeId }
+        return if (explicit.isNotEmpty()) explicit else _peers.value.map { it.id }
+    }
+
+    fun sendTyping(conversationId: String, isTyping: Boolean) {
+        if (GroupRoom.isGroupConversation(conversationId)) return
+        scope.launch {
+            sendPacketToPeer(conversationId, P2pPacket.Typing(senderId = nodeId, isTyping = isTyping))
+        }
+    }
+
+    fun startVoiceCall(peerId: String, isVideo: Boolean = false) {
+        if (GroupRoom.isGroupConversation(peerId)) {
+            _events.tryEmit("Видео и звонки доступны в личных чатах")
+            return
+        }
         if (_callState.value !is CallState.Idle) return
         val peer = _peers.value.firstOrNull { it.id == peerId } ?: return
         val callId = UUID.randomUUID().toString()
@@ -495,7 +658,8 @@ class P2pNodeEngine(context: Context) {
             callId = callId,
             peerId = peer.id,
             peerName = peer.displayName,
-            peerHost = peer.host
+            peerHost = peer.host,
+            isVideoCall = isVideo
         )
 
         scope.launch {
@@ -505,7 +669,8 @@ class P2pNodeEngine(context: Context) {
                     callId = callId,
                     callerId = nodeId,
                     callerName = _localNode.value.displayName,
-                    udpPort = myUdpPort
+                    udpPort = myUdpPort,
+                    isVideo = isVideo
                 )
             )
             if (!sent) {
@@ -519,6 +684,7 @@ class P2pNodeEngine(context: Context) {
         val incoming = _callState.value as? CallState.Incoming ?: return
         val myUdpPort = voiceCallEngine.ensureSocketOpen()
         voiceCallEngine.stopRingtoneAlert()
+        EtherNotificationHelper.cancelCallNotification(appContext)
 
         val audioHost = resolveAudioTargetHost(incoming.peerId, incoming.peerHost)
         _callState.value = CallState.Connected(
@@ -527,16 +693,24 @@ class P2pNodeEngine(context: Context) {
             peerName = incoming.peerName,
             peerHost = audioHost,
             remoteUdpPort = incoming.remoteUdpPort,
-            startedAtMillis = System.currentTimeMillis()
+            startedAtMillis = System.currentTimeMillis(),
+            isVideoCall = incoming.isVideoCall,
+            isCameraOn = incoming.isVideoCall,
+            isSpeakerOn = incoming.isVideoCall
         )
-        voiceCallEngine.startAudioSession(audioHost, incoming.remoteUdpPort)
+        voiceCallEngine.startAudioSession(
+            remoteHost = audioHost,
+            remoteUdpPort = incoming.remoteUdpPort,
+            speakerDefault = incoming.isVideoCall
+        )
 
         scope.launch {
             sendPacketToPeer(
                 incoming.peerId,
                 P2pPacket.CallAccept(
                     callId = incoming.callId,
-                    udpPort = myUdpPort
+                    udpPort = myUdpPort,
+                    isVideo = incoming.isVideoCall
                 )
             )
         }
@@ -545,6 +719,7 @@ class P2pNodeEngine(context: Context) {
     fun rejectIncomingCall() {
         val incoming = _callState.value as? CallState.Incoming ?: return
         voiceCallEngine.stopRingtoneAlert()
+        EtherNotificationHelper.cancelCallNotification(appContext)
         _callState.value = CallState.Idle
 
         scope.launch {
@@ -555,6 +730,7 @@ class P2pNodeEngine(context: Context) {
     fun endActiveCall() {
         voiceCallEngine.stopRingtoneAlert()
         voiceCallEngine.stopAudioSession()
+        EtherNotificationHelper.cancelCallNotification(appContext)
         val current = _callState.value
         _callState.value = CallState.Idle
 
@@ -581,6 +757,19 @@ class P2pNodeEngine(context: Context) {
         val newSpeaker = !current.isSpeakerOn
         voiceCallEngine.setSpeakerphoneOn(newSpeaker)
         _callState.value = current.copy(isSpeakerOn = newSpeaker)
+    }
+
+    fun toggleCallCamera() {
+        val current = _callState.value as? CallState.Connected ?: return
+        val enableCam = !current.isCameraOn
+        _callState.value = current.copy(
+            isCameraOn = enableCam,
+            isVideoCall = current.isVideoCall || enableCam
+        )
+    }
+
+    fun sendVideoFrameJpeg(jpegBytes: ByteArray) {
+        voiceCallEngine.sendVideoFrameJpeg(jpegBytes)
     }
 
     fun shutdown() {
@@ -783,9 +972,15 @@ class P2pNodeEngine(context: Context) {
     ) {
         when (packet) {
             is P2pPacket.TextMessage -> {
+                val convId = if (packet.roomId.isNotBlank()) {
+                    ensureGroupRoomExists(packet.roomId, listOf(senderPeerId, nodeId))
+                    "${GroupRoom.GROUP_CONVERSATION_PREFIX}${packet.roomId}"
+                } else {
+                    senderPeerId
+                }
                 val msg = ChatMessage(
                     id = packet.messageId,
-                    peerId = senderPeerId,
+                    peerId = convId,
                     senderId = packet.senderId,
                     senderName = packet.senderName,
                     text = packet.text,
@@ -793,10 +988,33 @@ class P2pNodeEngine(context: Context) {
                     isFromMe = false,
                     delivered = true
                 )
-                appendMessage(senderPeerId, msg)
-                incrementUnread(senderPeerId)
+                appendMessage(convId, msg)
+                incrementUnread(convId)
                 clearTyping(senderPeerId)
+                EtherNotificationHelper.notifyIncomingMessage(
+                    context = appContext,
+                    conversationId = convId,
+                    senderTitle = packet.senderName,
+                    previewText = packet.text
+                )
                 reply(P2pPacket.DeliveryAck(packet.messageId))
+            }
+
+            is P2pPacket.GroupInvite -> {
+                val room = GroupRoom(
+                    roomId = packet.roomId,
+                    name = packet.roomName,
+                    memberIds = (packet.memberIds + nodeId).distinct(),
+                    createdAt = packet.createdAt,
+                    unreadCount = 1
+                )
+                upsertGroupRoom(room)
+                EtherNotificationHelper.notifyIncomingMessage(
+                    context = appContext,
+                    conversationId = room.conversationId,
+                    senderTitle = packet.roomName,
+                    previewText = "${packet.creatorName} пригласил(а) вас в группу"
+                )
             }
 
             is P2pPacket.MediaInit -> {
@@ -815,6 +1033,12 @@ class P2pNodeEngine(context: Context) {
                 if (assembled != null) {
                     pendingIncomingMedia.remove(packet.transferId)
                     val init = buffer.init
+                    val convId = if (init.roomId.isNotBlank()) {
+                        ensureGroupRoomExists(init.roomId, listOf(buffer.senderPeerId, nodeId))
+                        "${GroupRoom.GROUP_CONVERSATION_PREFIX}${init.roomId}"
+                    } else {
+                        buffer.senderPeerId
+                    }
                     val savedFile = MediaTransferHelper.saveIncomingMedia(
                         context = appContext,
                         transferId = init.transferId,
@@ -825,7 +1049,7 @@ class P2pNodeEngine(context: Context) {
                     )
                     val msg = ChatMessage(
                         id = init.messageId,
-                        peerId = buffer.senderPeerId,
+                        peerId = convId,
                         senderId = init.senderId,
                         senderName = init.senderName,
                         text = init.caption,
@@ -836,11 +1060,26 @@ class P2pNodeEngine(context: Context) {
                         mediaLocalPath = savedFile.absolutePath,
                         mediaMimeType = init.mimeType,
                         mediaFileName = init.fileName,
-                        mediaSizeBytes = assembled.size.toLong()
+                        mediaSizeBytes = assembled.size.toLong(),
+                        mediaDurationMs = init.durationMs
                     )
-                    appendMessage(buffer.senderPeerId, msg)
-                    incrementUnread(buffer.senderPeerId)
+                    appendMessage(convId, msg)
+                    incrementUnread(convId)
                     clearTyping(buffer.senderPeerId)
+                    val label = when (init.mediaType) {
+                        MessageMediaType.IMAGE -> "📷 Фото"
+                        MessageMediaType.GIF -> "🎞️ GIF"
+                        MessageMediaType.VIDEO -> "🎬 Видео"
+                        MessageMediaType.AUDIO -> "🎤 Голосовое сообщение"
+                        MessageMediaType.FILE -> "📎 ${init.fileName}"
+                        MessageMediaType.TEXT -> init.caption
+                    }
+                    EtherNotificationHelper.notifyIncomingMessage(
+                        context = appContext,
+                        conversationId = convId,
+                        senderTitle = init.senderName,
+                        previewText = label
+                    )
                     reply(P2pPacket.DeliveryAck(init.messageId))
                 }
             }
@@ -862,9 +1101,15 @@ class P2pNodeEngine(context: Context) {
                         peerId = senderPeerId,
                         peerName = packet.callerName,
                         peerHost = remoteIp,
-                        remoteUdpPort = packet.udpPort
+                        remoteUdpPort = packet.udpPort,
+                        isVideoCall = packet.isVideo
                     )
                     voiceCallEngine.startRingtoneAlert()
+                    EtherNotificationHelper.notifyIncomingCall(
+                        context = appContext,
+                        callerName = packet.callerName,
+                        isVideo = packet.isVideo
+                    )
                 }
             }
 
@@ -875,15 +1120,23 @@ class P2pNodeEngine(context: Context) {
                         outgoing.peerId,
                         outgoing.peerHost.ifBlank { remoteIp }
                     )
+                    val isVideo = outgoing.isVideoCall || packet.isVideo
                     _callState.value = CallState.Connected(
                         callId = outgoing.callId,
                         peerId = outgoing.peerId,
                         peerName = outgoing.peerName,
                         peerHost = audioHost,
                         remoteUdpPort = packet.udpPort,
-                        startedAtMillis = System.currentTimeMillis()
+                        startedAtMillis = System.currentTimeMillis(),
+                        isVideoCall = isVideo,
+                        isCameraOn = isVideo,
+                        isSpeakerOn = isVideo
                     )
-                    voiceCallEngine.startAudioSession(audioHost, packet.udpPort)
+                    voiceCallEngine.startAudioSession(
+                        remoteHost = audioHost,
+                        remoteUdpPort = packet.udpPort,
+                        speakerDefault = isVideo
+                    )
                 }
             }
 
@@ -891,6 +1144,7 @@ class P2pNodeEngine(context: Context) {
                 val current = _callState.value
                 if (current is CallState.Outgoing && current.callId == packet.callId) {
                     _callState.value = CallState.Idle
+                    EtherNotificationHelper.cancelCallNotification(appContext)
                     _events.tryEmit("Вызов отклонён")
                 }
             }
@@ -906,6 +1160,7 @@ class P2pNodeEngine(context: Context) {
                 if (matches) {
                     voiceCallEngine.stopRingtoneAlert()
                     voiceCallEngine.stopAudioSession()
+                    EtherNotificationHelper.cancelCallNotification(appContext)
                     _callState.value = CallState.Idle
                     _events.tryEmit("Звонок завершён")
                 }
@@ -1032,6 +1287,36 @@ class P2pNodeEngine(context: Context) {
                 list + peer
             }
         }
+        if (!peer.id.startsWith("direct-")) {
+            scope.launch { repository.savePeer(peer) }
+        }
+    }
+
+    private fun upsertGroupRoom(room: GroupRoom) {
+        _groups.update { list ->
+            val idx = list.indexOfFirst { it.roomId == room.roomId }
+            if (idx >= 0) {
+                val old = list[idx]
+                list.toMutableList().apply {
+                    this[idx] = room.copy(unreadCount = old.unreadCount + room.unreadCount)
+                }
+            } else {
+                listOf(room) + list
+            }
+        }
+        scope.launch { repository.saveGroup(room) }
+    }
+
+    private fun ensureGroupRoomExists(roomId: String, memberIds: List<String>) {
+        if (_groups.value.any { it.roomId == roomId }) return
+        upsertGroupRoom(
+            GroupRoom(
+                roomId = roomId,
+                name = "Группа ${roomId.take(4).uppercase()}",
+                memberIds = memberIds.distinct(),
+                createdAt = System.currentTimeMillis()
+            )
+        )
     }
 
     private fun removeProvisionalPeer(provisionalId: String) {
@@ -1046,10 +1331,19 @@ class P2pNodeEngine(context: Context) {
         }
     }
 
-    private fun incrementUnread(peerId: String) {
-        _peers.update { list ->
-            list.map {
-                if (it.id == peerId) it.copy(unreadCount = it.unreadCount + 1) else it
+    private fun incrementUnread(conversationId: String) {
+        if (GroupRoom.isGroupConversation(conversationId)) {
+            val roomId = GroupRoom.extractRoomId(conversationId)
+            _groups.update { list ->
+                list.map {
+                    if (it.roomId == roomId) it.copy(unreadCount = it.unreadCount + 1) else it
+                }
+            }
+        } else {
+            _peers.update { list ->
+                list.map {
+                    if (it.id == conversationId) it.copy(unreadCount = it.unreadCount + 1) else it
+                }
             }
         }
     }
@@ -1075,21 +1369,23 @@ class P2pNodeEngine(context: Context) {
         }
     }
 
-    private fun appendMessage(peerId: String, message: ChatMessage) {
+    private fun appendMessage(conversationId: String, message: ChatMessage) {
         _messagesByPeer.update { map ->
-            val current = map[peerId].orEmpty()
+            val current = map[conversationId].orEmpty()
             if (current.any { it.id == message.id }) map
-            else map + (peerId to (current + message))
+            else map + (conversationId to (current + message))
         }
+        scope.launch { repository.saveMessage(message) }
     }
 
-    private fun markMessageDelivered(peerId: String, messageId: String) {
+    private fun markMessageDelivered(conversationId: String, messageId: String) {
         _messagesByPeer.update { map ->
-            val current = map[peerId] ?: return@update map
-            map + (peerId to current.map {
+            val current = map[conversationId] ?: return@update map
+            map + (conversationId to current.map {
                 if (it.id == messageId) it.copy(delivered = true) else it
             })
         }
+        scope.launch { repository.markMessageDelivered(messageId) }
     }
 
     private class PeerSession(
@@ -1155,5 +1451,14 @@ class P2pNodeEngine(context: Context) {
         private const val KEY_DISPLAY_NAME = "display_name"
         private const val KEY_MESH_PASSPHRASE = "mesh_passphrase"
         private const val CONNECT_TIMEOUT_MS = 4500
+
+        @Volatile
+        private var INSTANCE: P2pNodeEngine? = null
+
+        fun getInstance(context: Context): P2pNodeEngine {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: P2pNodeEngine(context.applicationContext).also { INSTANCE = it }
+            }
+        }
     }
 }

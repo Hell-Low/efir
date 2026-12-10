@@ -25,7 +25,7 @@ data class GitHubReleaseInfo(
 ) {
     val displayVersion: String
         get() = when {
-            buildNumber != null -> "v1.1.$buildNumber (Сборка #$buildNumber)"
+            buildNumber != null -> "v1.2.$buildNumber (Сборка #$buildNumber)"
             tagName.isNotBlank() && tagName != "latest-apk" -> tagName
             releaseTitle.isNotBlank() -> releaseTitle
             else -> "Новая сборка"

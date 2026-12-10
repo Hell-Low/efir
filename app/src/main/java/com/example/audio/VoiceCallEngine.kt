@@ -27,6 +27,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -53,6 +58,15 @@ class VoiceCallEngine(
 
     private var ringtone: Ringtone? = null
 
+    private val _remoteVideoFrame = MutableStateFlow<Bitmap?>(null)
+    val remoteVideoFrame: StateFlow<Bitmap?> = _remoteVideoFrame.asStateFlow()
+
+    @Volatile
+    private var activeRemoteAddress: InetAddress? = null
+
+    @Volatile
+    private var activeRemoteUdpPort: Int = 0
+
     @Volatile
     private var isCallActive = false
 
@@ -64,6 +78,9 @@ class VoiceCallEngine(
 
     @Volatile
     private var remoteLevel = 0f
+
+    @Volatile
+    private var videoFrameSeq = 0
 
     fun ensureSocketOpen(): Int {
         val existing = udpSocket
@@ -120,17 +137,20 @@ class VoiceCallEngine(
     }
 
     @SuppressLint("MissingPermission")
-    fun startAudioSession(remoteHost: String, remoteUdpPort: Int) {
+    fun startAudioSession(remoteHost: String, remoteUdpPort: Int, speakerDefault: Boolean = false) {
         stopAudioSession()
         if (remoteUdpPort <= 0) return
 
         ensureSocketOpen()
+        activeRemoteAddress = runCatching { InetAddress.getByName(remoteHost) }.getOrNull()
+        activeRemoteUdpPort = remoteUdpPort
         isCallActive = true
         isMuted = false
         localLevel = 0f
         remoteLevel = 0f
+        _remoteVideoFrame.value = null
 
-        configureAudioRouting(speakerOn = false)
+        configureAudioRouting(speakerOn = speakerDefault)
 
         playbackJob = scope.launch(Dispatchers.IO) {
             runPlaybackLoop()
@@ -147,6 +167,26 @@ class VoiceCallEngine(
             }
         } else {
             Log.w(TAG, "RECORD_AUDIO permission missing; capture disabled")
+        }
+    }
+
+    fun sendVideoFrameJpeg(jpegBytes: ByteArray) {
+        if (!isCallActive) return
+        val addr = activeRemoteAddress ?: return
+        val port = activeRemoteUdpPort
+        val socket = udpSocket ?: return
+        if (port <= 0 || jpegBytes.isEmpty() || jpegBytes.size > 48_000) return
+
+        val packetBuf = ByteArray(HEADER_SIZE + jpegBytes.size)
+        packetBuf[0] = V_MAGIC_0
+        packetBuf[1] = V_MAGIC_1
+        packetBuf[2] = V_MAGIC_2
+        packetBuf[3] = V_MAGIC_3
+        ByteBuffer.wrap(packetBuf, 4, 4).putInt(videoFrameSeq++)
+        System.arraycopy(jpegBytes, 0, packetBuf, HEADER_SIZE, jpegBytes.size)
+
+        runCatching {
+            socket.send(DatagramPacket(packetBuf, packetBuf.size, addr, port))
         }
     }
 
@@ -309,7 +349,7 @@ class VoiceCallEngine(
         }
         audioTrack = track
 
-        val recvBuf = ByteArray(HEADER_SIZE + FRAME_BYTES + 128)
+        val recvBuf = ByteArray(64 * 1024)
         runCatching {
             track.play()
             while (isCallActive && scope.isActive) {
@@ -318,6 +358,18 @@ class VoiceCallEngine(
                 socket.receive(packet)
                 if (!isCallActive) break
                 if (packet.length < HEADER_SIZE) continue
+
+                if (hasVideoMagic(recvBuf)) {
+                    val jpegLen = packet.length - HEADER_SIZE
+                    if (jpegLen > 64) {
+                        val bmp = BitmapFactory.decodeByteArray(recvBuf, HEADER_SIZE, jpegLen)
+                        if (bmp != null) {
+                            _remoteVideoFrame.value = bmp
+                        }
+                    }
+                    continue
+                }
+
                 if (!hasMagic(recvBuf)) continue
 
                 val pcmLen = packet.length - HEADER_SIZE
@@ -340,6 +392,9 @@ class VoiceCallEngine(
 
     fun stopAudioSession() {
         isCallActive = false
+        activeRemoteAddress = null
+        activeRemoteUdpPort = 0
+        _remoteVideoFrame.value = null
         captureJob?.cancel()
         playbackJob?.cancel()
         captureJob = null
@@ -400,6 +455,9 @@ class VoiceCallEngine(
     private fun hasMagic(buf: ByteArray): Boolean =
         buf[0] == MAGIC_0 && buf[1] == MAGIC_1 && buf[2] == MAGIC_2 && buf[3] == MAGIC_3
 
+    private fun hasVideoMagic(buf: ByteArray): Boolean =
+        buf[0] == V_MAGIC_0 && buf[1] == V_MAGIC_1 && buf[2] == V_MAGIC_2 && buf[3] == V_MAGIC_3
+
     private fun computeNormalizedAmplitude(buf: ByteArray, length: Int, offset: Int = 0): Float {
         if (length < 2) return 0f
         var sumAbs = 0L
@@ -426,5 +484,9 @@ class VoiceCallEngine(
         private const val MAGIC_1 = 'P'.code.toByte()
         private const val MAGIC_2 = '2'.code.toByte()
         private const val MAGIC_3 = 'P'.code.toByte()
+        private const val V_MAGIC_0 = 'V'.code.toByte()
+        private const val V_MAGIC_1 = 'P'.code.toByte()
+        private const val V_MAGIC_2 = '2'.code.toByte()
+        private const val V_MAGIC_3 = 'P'.code.toByte()
     }
 }

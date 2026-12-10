@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -58,6 +59,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
@@ -65,26 +67,61 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.model.CallState
+import com.example.model.ChatMessage
+import com.example.p2p.EtherNodeForegroundService
+import com.example.p2p.EtherNotificationHelper
 import com.example.ui.EtherViewModel
 import com.example.ui.screens.CallOverlay
+import com.example.ui.screens.ChangelogDialog
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.ChatsTabScreen
 import com.example.ui.screens.ConnectByCodeDialog
 import com.example.ui.screens.GitHubUpdateDialog
 import com.example.ui.screens.PeersScreen
+import com.example.ui.screens.QrScannerDialog
+import com.example.ui.screens.QrShareDialog
 import com.example.ui.theme.EtherTheme
 import com.example.vpn.EtherMeshVpnService
 import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : ComponentActivity() {
+
+    private var pendingConversationId by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        EtherNotificationHelper.ensureChannels(this)
+        pendingConversationId = intent?.getStringExtra(EtherNotificationHelper.EXTRA_OPEN_CONVERSATION_ID)
+
         setContent {
             EtherTheme {
-                EtherApp()
+                EtherApp(
+                    pendingOpenConversationId = pendingConversationId,
+                    onConsumedPendingConversation = { pendingConversationId = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val convId = intent.getStringExtra(EtherNotificationHelper.EXTRA_OPEN_CONVERSATION_ID)
+        if (!convId.isNullOrBlank()) {
+            pendingConversationId = convId
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        EtherNotificationHelper.isAppVisible = true
+    }
+
+    override fun onStop() {
+        EtherNotificationHelper.isAppVisible = false
+        super.onStop()
     }
 }
 
@@ -97,7 +134,11 @@ private enum class MainTab {
 }
 
 @Composable
-fun EtherApp(viewModel: EtherViewModel = viewModel()) {
+fun EtherApp(
+    viewModel: EtherViewModel = viewModel(),
+    pendingOpenConversationId: String? = null,
+    onConsumedPendingConversation: () -> Unit = {}
+) {
     val context = LocalContext.current
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -106,18 +147,29 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
     val localNode by viewModel.localNode.collectAsStateWithLifecycle()
     val meshVpnState by viewModel.meshVpnState.collectAsStateWithLifecycle()
     val peers by viewModel.peers.collectAsStateWithLifecycle()
+    val groups by viewModel.groups.collectAsStateWithLifecycle()
     val wifiDirectPeers by viewModel.wifiDirectPeers.collectAsStateWithLifecycle()
     val isWifiDirectScanning by viewModel.isWifiDirectScanning.collectAsStateWithLifecycle()
+    val isBackgroundServiceRunning by viewModel.isBackgroundServiceRunning.collectAsStateWithLifecycle()
     val messagesByPeer by viewModel.messagesByPeer.collectAsStateWithLifecycle()
     val callState by viewModel.callState.collectAsStateWithLifecycle()
+    val remoteVideoFrame by viewModel.remoteVideoFrame.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(MainTab.CHATS) }
     var showGlobalConnectDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showChangelogDialog by remember { mutableStateOf(false) }
+    var qrSharePayload by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showQrScanner by remember { mutableStateOf(false) }
 
     var pendingVoiceAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showMicDeniedDialog by remember { mutableStateOf(false) }
+
+    var pendingCameraAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var showCameraDeniedDialog by remember { mutableStateOf(false) }
+
+    var pendingCallPermissionsAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     var pendingNearbyAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showNearbyDeniedDialog by remember { mutableStateOf(false) }
@@ -148,6 +200,40 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
         }
     }
 
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingCameraAction
+        pendingCameraAction = null
+        if (granted) {
+            action?.invoke()
+        } else {
+            showCameraDeniedDialog = true
+        }
+    }
+
+    val videoCallPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val action = pendingCallPermissionsAction
+        pendingCallPermissionsAction = null
+        val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val camGranted = grants[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        when {
+            micGranted && camGranted -> action?.invoke()
+            !micGranted -> showMicDeniedDialog = true
+            else -> showCameraDeniedDialog = true
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        EtherNodeForegroundService.start(context)
+    }
+
     val nearbyPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -170,6 +256,38 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
         } else {
             pendingVoiceAction = action
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    fun runWithCameraPermission(action: () -> Unit) {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            action()
+        } else {
+            pendingCameraAction = action
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    fun runWithVideoCallPermissions(action: () -> Unit) {
+        val micGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val camGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (micGranted && camGranted) {
+            action()
+        } else {
+            pendingCallPermissionsAction = action
+            videoCallPermissionsLauncher.launch(
+                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+            )
         }
     }
 
@@ -204,6 +322,20 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
         }
     }
 
+    fun handleToggleBackgroundService(enable: Boolean) {
+        if (!enable) {
+            EtherNodeForegroundService.stop(context)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !EtherNotificationHelper.hasPostNotificationPermission(context)
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            EtherNodeForegroundService.start(context)
+        }
+    }
+
     fun openApkDownloadUrl(url: String) {
         runCatching {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
@@ -214,6 +346,61 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
             uiScope.launch {
                 snackbarHostState.showSnackbar("Не удалось открыть ссылку: $url")
             }
+        }
+    }
+
+    fun openReceivedFile(ctx: Context, message: ChatMessage) {
+        val path = message.mediaLocalPath ?: return
+        val file = File(path)
+        if (!file.exists()) {
+            uiScope.launch {
+                snackbarHostState.showSnackbar("Файл не найден на устройстве")
+            }
+            return
+        }
+        runCatching {
+            val contentUri = FileProvider.getUriForFile(
+                ctx,
+                "${ctx.packageName}.fileprovider",
+                file
+            )
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, message.mediaMimeType ?: "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching {
+                ctx.startActivity(viewIntent)
+            }.onFailure {
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = message.mediaMimeType ?: "*/*"
+                    putExtra(Intent.EXTRA_STREAM, contentUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                ctx.startActivity(Intent.createChooser(shareIntent, message.mediaFileName ?: "Файл"))
+            }
+        }.onFailure {
+            uiScope.launch {
+                snackbarHostState.showSnackbar("Не удалось открыть файл")
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (EtherNotificationHelper.hasPostNotificationPermission(context) &&
+            !EtherNodeForegroundService.isServiceRunning
+        ) {
+            EtherNodeForegroundService.start(context)
+        }
+    }
+
+    LaunchedEffect(pendingOpenConversationId) {
+        val convId = pendingOpenConversationId
+        if (!convId.isNullOrBlank()) {
+            viewModel.openChatWithPeer(convId)
+            navController.navigate("chat/${Uri.encode(convId)}") {
+                launchSingleTop = true
+            }
+            onConsumedPendingConversation()
         }
     }
 
@@ -233,7 +420,9 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                     currentTab = MainTab.CHATS
                 }
 
-                val unreadTotal = remember(peers) { peers.sumOf { it.unreadCount } }
+                val unreadTotal = remember(peers, groups) {
+                    peers.sumOf { it.unreadCount } + groups.sumOf { it.unreadCount }
+                }
 
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val isWideScreen = maxWidth >= 720.dp
@@ -293,6 +482,7 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                                 when (currentTab) {
                                     MainTab.CHATS -> ChatsTabScreen(
                                         peers = peers,
+                                        groups = groups,
                                         messagesByPeer = messagesByPeer,
                                         updateState = updateState,
                                         onOpenChat = { peerId ->
@@ -304,8 +494,15 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                                                 viewModel.startVoiceCall(peerId)
                                             }
                                         },
+                                        onCreateGroup = { name, memberIds ->
+                                            val room = viewModel.createGroupRoom(name, memberIds)
+                                            if (room != null) {
+                                                navController.navigate("chat/${Uri.encode(room.conversationId)}")
+                                            }
+                                        },
                                         onConnectByCode = { showGlobalConnectDialog = true },
                                         onGoToNetworkTab = { currentTab = MainTab.NETWORK },
+                                        onOpenChangelog = { showChangelogDialog = true },
                                         onOpenUpdateDialog = { showUpdateDialog = true },
                                         onDownloadUpdate = ::openApkDownloadUrl,
                                         onDismissUpdateBanner = viewModel::dismissUpdateBanner
@@ -317,9 +514,11 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                                         peers = peers,
                                         wifiDirectPeers = wifiDirectPeers,
                                         isWifiDirectScanning = isWifiDirectScanning,
+                                        isBackgroundServiceRunning = isBackgroundServiceRunning,
                                         updateState = updateState,
                                         onRescanPeers = viewModel::rescanPeers,
                                         onToggleMeshVpn = ::handleToggleMeshVpn,
+                                        onToggleBackgroundService = ::handleToggleBackgroundService,
                                         onRefreshGlobalCode = viewModel::refreshGlobalCode,
                                         onUpdateMeshPassphrase = viewModel::updateMeshPassphrase,
                                         onStartNearbyDirect = {
@@ -333,6 +532,12 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                                             }
                                         },
                                         onConnectByCode = viewModel::connectByInviteCode,
+                                        onScanQrCode = {
+                                            runWithCameraPermission { showQrScanner = true }
+                                        },
+                                        onShowQrCode = { title, code ->
+                                            qrSharePayload = title to code
+                                        },
                                         onUpdateName = viewModel::updateDisplayName,
                                         onOpenChat = { peerId ->
                                             viewModel.openChatWithPeer(peerId)
@@ -343,6 +548,7 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                                                 viewModel.startVoiceCall(peerId)
                                             }
                                         },
+                                        onOpenChangelog = { showChangelogDialog = true },
                                         onOpenUpdateDialog = { showUpdateDialog = true },
                                         onDownloadUpdate = ::openApkDownloadUrl,
                                         onDismissUpdateBanner = viewModel::dismissUpdateBanner,
@@ -409,6 +615,7 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                             when (currentTab) {
                                 MainTab.CHATS -> ChatsTabScreen(
                                     peers = peers,
+                                    groups = groups,
                                     messagesByPeer = messagesByPeer,
                                     updateState = updateState,
                                     onOpenChat = { peerId ->
@@ -420,8 +627,15 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                                             viewModel.startVoiceCall(peerId)
                                         }
                                     },
+                                    onCreateGroup = { name, memberIds ->
+                                        val room = viewModel.createGroupRoom(name, memberIds)
+                                        if (room != null) {
+                                            navController.navigate("chat/${Uri.encode(room.conversationId)}")
+                                        }
+                                    },
                                     onConnectByCode = { showGlobalConnectDialog = true },
                                     onGoToNetworkTab = { currentTab = MainTab.NETWORK },
+                                    onOpenChangelog = { showChangelogDialog = true },
                                     onOpenUpdateDialog = { showUpdateDialog = true },
                                     onDownloadUpdate = ::openApkDownloadUrl,
                                     onDismissUpdateBanner = viewModel::dismissUpdateBanner,
@@ -434,9 +648,11 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                                     peers = peers,
                                     wifiDirectPeers = wifiDirectPeers,
                                     isWifiDirectScanning = isWifiDirectScanning,
+                                    isBackgroundServiceRunning = isBackgroundServiceRunning,
                                     updateState = updateState,
                                     onRescanPeers = viewModel::rescanPeers,
                                     onToggleMeshVpn = ::handleToggleMeshVpn,
+                                    onToggleBackgroundService = ::handleToggleBackgroundService,
                                     onRefreshGlobalCode = viewModel::refreshGlobalCode,
                                     onUpdateMeshPassphrase = viewModel::updateMeshPassphrase,
                                     onStartNearbyDirect = {
@@ -450,6 +666,12 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                                         }
                                     },
                                     onConnectByCode = viewModel::connectByInviteCode,
+                                    onScanQrCode = {
+                                        runWithCameraPermission { showQrScanner = true }
+                                    },
+                                    onShowQrCode = { title, code ->
+                                        qrSharePayload = title to code
+                                    },
                                     onUpdateName = viewModel::updateDisplayName,
                                     onOpenChat = { peerId ->
                                         viewModel.openChatWithPeer(peerId)
@@ -460,6 +682,7 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                                             viewModel.startVoiceCall(peerId)
                                         }
                                     },
+                                    onOpenChangelog = { showChangelogDialog = true },
                                     onOpenUpdateDialog = { showUpdateDialog = true },
                                     onDownloadUpdate = ::openApkDownloadUrl,
                                     onDismissUpdateBanner = viewModel::dismissUpdateBanner,
@@ -482,7 +705,8 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
             ) { backStackEntry ->
                 val encodedId = backStackEntry.arguments?.getString("peerId").orEmpty()
                 val peerId = Uri.decode(encodedId)
-                val peer = peers.firstOrNull { it.id == peerId }
+                val group = groups.firstOrNull { it.conversationId == peerId }
+                val peer = if (group == null) peers.firstOrNull { it.id == peerId } else null
                 val messages = messagesByPeer[peerId].orEmpty()
 
                 LaunchedEffect(peerId, messages.size) {
@@ -493,12 +717,21 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                     contract = ActivityResultContracts.PickVisualMedia()
                 ) { uri ->
                     if (uri != null) {
-                        viewModel.sendMediaMessage(peerId, uri)
+                        viewModel.sendMediaMessage(peerId, uri, forceDocumentMode = false)
+                    }
+                }
+
+                val documentPickerLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.sendMediaMessage(peerId, uri, forceDocumentMode = true)
                     }
                 }
 
                 ChatScreen(
                     peer = peer,
+                    group = group,
                     messages = messages,
                     onBack = { navController.popBackStack() },
                     onSendMessage = { text -> viewModel.sendTextMessage(peerId, text) },
@@ -507,10 +740,23 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                         )
                     },
+                    onPickDocument = {
+                        documentPickerLauncher.launch(arrayOf("*/*"))
+                    },
+                    onSendVoiceNote = { file, durationMs ->
+                        viewModel.sendVoiceMessage(peerId, file, durationMs)
+                    },
+                    onRequestMicPermission = ::runWithMicPermission,
+                    onOpenFile = { message -> openReceivedFile(context, message) },
                     onTypingChanged = { typing -> viewModel.sendTyping(peerId, typing) },
                     onStartVoiceCall = {
                         runWithMicPermission {
-                            viewModel.startVoiceCall(peerId)
+                            viewModel.startVoiceCall(peerId, isVideo = false)
+                        }
+                    },
+                    onStartVideoCall = {
+                        runWithVideoCallPermissions {
+                            viewModel.startVoiceCall(peerId, isVideo = true)
                         }
                     }
                 )
@@ -519,15 +765,29 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
 
         CallOverlay(
             callState = callState,
+            remoteVideoFrame = remoteVideoFrame,
             onAccept = {
-                runWithMicPermission {
-                    viewModel.acceptIncomingCall()
+                val incomingIsVideo = (callState as? CallState.Incoming)?.isVideoCall == true
+                if (incomingIsVideo) {
+                    runWithVideoCallPermissions {
+                        viewModel.acceptIncomingCall()
+                    }
+                } else {
+                    runWithMicPermission {
+                        viewModel.acceptIncomingCall()
+                    }
                 }
             },
             onReject = viewModel::rejectIncomingCall,
             onEndCall = viewModel::endActiveCall,
             onToggleMute = viewModel::toggleMute,
-            onToggleSpeaker = viewModel::toggleSpeaker
+            onToggleSpeaker = viewModel::toggleSpeaker,
+            onToggleCamera = {
+                runWithCameraPermission {
+                    viewModel.toggleCallCamera()
+                }
+            },
+            onSendVideoFrame = viewModel::sendVideoFrameJpeg
         )
 
         SnackbarHost(
@@ -545,6 +805,38 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                 showGlobalConnectDialog = false
                 viewModel.connectByInviteCode(code)
             }
+        )
+    }
+
+    val qrPayload = qrSharePayload
+    if (qrPayload != null) {
+        QrShareDialog(
+            title = qrPayload.first,
+            inviteCode = qrPayload.second,
+            onDismiss = { qrSharePayload = null },
+            onCopied = { code ->
+                qrSharePayload = null
+                uiScope.launch {
+                    snackbarHostState.showSnackbar("Код $code скопирован")
+                }
+            }
+        )
+    }
+
+    if (showQrScanner) {
+        QrScannerDialog(
+            onCodeScanned = { code ->
+                showQrScanner = false
+                viewModel.connectByInviteCode(code)
+            },
+            onDismiss = { showQrScanner = false }
+        )
+    }
+
+    if (showChangelogDialog) {
+        ChangelogDialog(
+            currentVersionName = BuildConfig.VERSION_NAME,
+            onDismiss = { showChangelogDialog = false }
         )
     }
 
@@ -567,6 +859,19 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
             text = { Text(stringResource(R.string.mic_permission_denied)) },
             confirmButton = {
                 TextButton(onClick = { showMicDeniedDialog = false }) {
+                    Text(stringResource(R.string.save_action))
+                }
+            }
+        )
+    }
+
+    if (showCameraDeniedDialog) {
+        AlertDialog(
+            onDismissRequest = { showCameraDeniedDialog = false },
+            title = { Text(stringResource(R.string.camera_permission_needed)) },
+            text = { Text(stringResource(R.string.camera_permission_denied)) },
+            confirmButton = {
+                TextButton(onClick = { showCameraDeniedDialog = false }) {
                     Text(stringResource(R.string.save_action))
                 }
             }

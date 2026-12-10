@@ -1,6 +1,15 @@
 package com.example.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.os.SystemClock
+import android.util.Size
 import androidx.activity.compose.BackHandler
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -9,7 +18,9 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,12 +39,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
-import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PhoneInTalk
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
@@ -42,6 +54,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -52,23 +65,34 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.model.CallState
 import kotlinx.coroutines.delay
+import java.io.ByteArrayOutputStream
 import java.util.Locale
+import java.util.concurrent.Executors
 
 @Composable
 fun CallOverlay(
     callState: CallState,
+    remoteVideoFrame: Bitmap?,
     onAccept: () -> Unit,
     onReject: () -> Unit,
     onEndCall: () -> Unit,
     onToggleMute: () -> Unit,
-    onToggleSpeaker: () -> Unit
+    onToggleSpeaker: () -> Unit,
+    onToggleCamera: () -> Unit,
+    onSendVideoFrame: (ByteArray) -> Unit
 ) {
     if (callState is CallState.Idle) return
 
@@ -81,28 +105,32 @@ fun CallOverlay(
     }
 
     val peerName: String
-    val peerHost: String
     val localLevel: Float
     val remoteLevel: Float
+    val isVideoCall: Boolean
+    val isCameraOn: Boolean
 
     when (callState) {
         is CallState.Incoming -> {
             peerName = callState.peerName
-            peerHost = callState.peerHost
             localLevel = 0f
             remoteLevel = 0.2f
+            isVideoCall = callState.isVideoCall
+            isCameraOn = false
         }
         is CallState.Outgoing -> {
             peerName = callState.peerName
-            peerHost = callState.peerHost
             localLevel = 0.15f
             remoteLevel = 0f
+            isVideoCall = callState.isVideoCall
+            isCameraOn = false
         }
         is CallState.Connected -> {
             peerName = callState.peerName
-            peerHost = callState.peerHost
             localLevel = callState.localAudioLevel
             remoteLevel = callState.remoteAudioLevel
+            isVideoCall = callState.isVideoCall
+            isCameraOn = callState.isCameraOn
         }
         CallState.Idle -> return
     }
@@ -142,206 +170,403 @@ fun CallOverlay(
 
     val primaryColor = MaterialTheme.colorScheme.primary
     val secondaryColor = MaterialTheme.colorScheme.secondary
+    val showVideoSurface = callState is CallState.Connected && isVideoCall
 
     Surface(
-        color = MaterialTheme.colorScheme.background,
+        color = if (showVideoSurface) Color.Black else MaterialTheme.colorScheme.background,
         modifier = Modifier.fillMaxSize()
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            primaryColor.copy(alpha = 0.16f),
-                            MaterialTheme.colorScheme.background,
-                            secondaryColor.copy(alpha = 0.12f)
-                        )
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (showVideoSurface) {
+                if (remoteVideoFrame != null) {
+                    Image(
+                        bitmap = remoteVideoFrame.asImageBitmap(),
+                        contentDescription = peerName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
                     )
-                )
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(horizontal = 24.dp, vertical = 28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f)
-                ) {
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color(0xFF0E1621),
+                                        Color(0xFF090C12)
+                                    )
+                                )
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(
+                                modifier = Modifier
+                                    .size(96.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = peerName.take(2).uppercase(),
+                                    style = MaterialTheme.typography.headlineLarge,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Text(
+                                text = stringResource(R.string.waiting_remote_video),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White.copy(alpha = 0.78f)
+                            )
+                        }
+                    }
+                }
+
+                if (isCameraOn) {
+                    LocalCameraPipPreview(
+                        onSendVideoFrame = onSendVideoFrame,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .windowInsetsPadding(WindowInsets.safeDrawing)
+                            .padding(top = 72.dp, end = 16.dp)
+                            .size(width = 112.dp, height = 156.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .border(1.5.dp, Color.White.copy(alpha = 0.75f), RoundedCornerShape(18.dp))
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (!showVideoSurface) {
+                            Modifier.background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        primaryColor.copy(alpha = 0.16f),
+                                        MaterialTheme.colorScheme.background,
+                                        secondaryColor.copy(alpha = 0.12f)
+                                    )
+                                )
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(horizontal = 24.dp, vertical = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (showVideoSurface) {
+                            Color.Black.copy(alpha = 0.55f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f)
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (isVideoCall) Icons.Default.Videocam else Icons.Default.GraphicEq,
+                                contentDescription = null,
+                                tint = primaryColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = when (callState) {
+                                    is CallState.Incoming -> stringResource(
+                                        if (isVideoCall) R.string.incoming_video_call_label else R.string.incoming_call_label
+                                    )
+                                    is CallState.Outgoing -> stringResource(
+                                        if (isVideoCall) R.string.outgoing_video_call_label else R.string.outgoing_call_label
+                                    )
+                                    is CallState.Connected -> stringResource(
+                                        if (isVideoCall) R.string.connected_video_call_label else R.string.connected_call_label
+                                    )
+                                    CallState.Idle -> ""
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (showVideoSurface) Color.White else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(if (showVideoSurface) 10.dp else 22.dp))
+
+                    Text(
+                        text = peerName,
+                        style = if (showVideoSurface) MaterialTheme.typography.titleLarge else MaterialTheme.typography.displaySmall,
+                        color = if (showVideoSurface) Color.White else MaterialTheme.colorScheme.onBackground
+                    )
+                    if (!showVideoSurface) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = stringResource(R.string.status_direct_p2p),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    if (callState is CallState.Connected) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val mins = elapsedSeconds / 60
+                        val secs = elapsedSeconds % 60
+                        Text(
+                            text = String.format(Locale.US, "%02d:%02d", mins, secs),
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontFamily = com.example.ui.theme.JetBrainsMonoFontFamily
+                            ),
+                            color = primaryColor
+                        )
+                    }
+                }
+
+                if (!showVideoSurface) {
+                    Box(
+                        modifier = Modifier.size(240.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val baseRadius = size.minDimension * 0.27f
+                            val maxRadius = size.minDimension * 0.48f
+
+                            if (callState is CallState.Incoming || callState is CallState.Outgoing) {
+                                val expand1 = baseRadius + (maxRadius - baseRadius) * ringWave
+                                val alpha1 = (1f - ringWave) * 0.55f
+                                drawCircle(
+                                    color = primaryColor.copy(alpha = alpha1),
+                                    radius = expand1,
+                                    style = Stroke(width = 4.dp.toPx())
+                                )
+                                val wave2 = (ringWave + 0.5f) % 1f
+                                val expand2 = baseRadius + (maxRadius - baseRadius) * wave2
+                                val alpha2 = (1f - wave2) * 0.45f
+                                drawCircle(
+                                    color = secondaryColor.copy(alpha = alpha2),
+                                    radius = expand2,
+                                    style = Stroke(width = 3.dp.toPx())
+                                )
+                            } else {
+                                val remoteRadius = baseRadius + (maxRadius - baseRadius) * animatedRemote
+                                val localRadius = baseRadius + (maxRadius - baseRadius) * 0.72f * animatedLocal
+
+                                drawCircle(
+                                    color = secondaryColor.copy(alpha = 0.25f + animatedRemote * 0.45f),
+                                    radius = remoteRadius,
+                                    style = Stroke(width = 5.dp.toPx())
+                                )
+                                drawCircle(
+                                    color = primaryColor.copy(alpha = 0.25f + animatedLocal * 0.55f),
+                                    radius = localRadius,
+                                    style = Stroke(width = 4.dp.toPx())
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(116.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = peerName.take(2).uppercase(),
+                                style = MaterialTheme.typography.displaySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                } else {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+
+                if (callState is CallState.Incoming) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.GraphicEq,
-                            contentDescription = null,
-                            tint = primaryColor,
-                            modifier = Modifier.size(16.dp)
+                        CallActionCircle(
+                            icon = Icons.Default.CallEnd,
+                            label = stringResource(R.string.decline_call),
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = Color.White,
+                            onClick = onReject,
+                            testTag = "decline_call_button"
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = when (callState) {
-                                is CallState.Incoming -> stringResource(R.string.incoming_call_label)
-                                is CallState.Outgoing -> stringResource(R.string.outgoing_call_label)
-                                is CallState.Connected -> stringResource(R.string.connected_call_label)
-                                CallState.Idle -> ""
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(22.dp))
-
-                Text(
-                    text = peerName,
-                    style = MaterialTheme.typography.displaySmall
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = stringResource(R.string.status_direct_p2p),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                if (callState is CallState.Connected) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    val mins = elapsedSeconds / 60
-                    val secs = elapsedSeconds % 60
-                    Text(
-                        text = String.format(Locale.US, "%02d:%02d", mins, secs),
-                        style = MaterialTheme.typography.titleLarge.copy(
-                            fontFamily = com.example.ui.theme.JetBrainsMonoFontFamily
-                        ),
-                        color = primaryColor
-                    )
-                }
-            }
-
-            Box(
-                modifier = Modifier.size(240.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val baseRadius = size.minDimension * 0.27f
-                    val maxRadius = size.minDimension * 0.48f
-
-                    if (callState is CallState.Incoming || callState is CallState.Outgoing) {
-                        val expand1 = baseRadius + (maxRadius - baseRadius) * ringWave
-                        val alpha1 = (1f - ringWave) * 0.55f
-                        drawCircle(
-                            color = primaryColor.copy(alpha = alpha1),
-                            radius = expand1,
-                            style = Stroke(width = 4.dp.toPx())
-                        )
-                        val wave2 = (ringWave + 0.5f) % 1f
-                        val expand2 = baseRadius + (maxRadius - baseRadius) * wave2
-                        val alpha2 = (1f - wave2) * 0.45f
-                        drawCircle(
-                            color = secondaryColor.copy(alpha = alpha2),
-                            radius = expand2,
-                            style = Stroke(width = 3.dp.toPx())
-                        )
-                    } else {
-                        val remoteRadius = baseRadius + (maxRadius - baseRadius) * animatedRemote
-                        val localRadius = baseRadius + (maxRadius - baseRadius) * 0.72f * animatedLocal
-
-                        drawCircle(
-                            color = secondaryColor.copy(alpha = 0.25f + animatedRemote * 0.45f),
-                            radius = remoteRadius,
-                            style = Stroke(width = 5.dp.toPx())
-                        )
-                        drawCircle(
-                            color = primaryColor.copy(alpha = 0.25f + animatedLocal * 0.55f),
-                            radius = localRadius,
-                            style = Stroke(width = 4.dp.toPx())
+                        CallActionCircle(
+                            icon = if (isVideoCall) Icons.Default.Videocam else Icons.Default.PhoneInTalk,
+                            label = stringResource(R.string.accept_call),
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            onClick = onAccept,
+                            testTag = "accept_call_button"
                         )
                     }
-                }
+                } else {
+                    val isMuted = (callState as? CallState.Connected)?.isMuted == true
+                    val isSpeakerOn = (callState as? CallState.Connected)?.isSpeakerOn == true
 
-                Box(
-                    modifier = Modifier
-                        .size(116.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = peerName.take(2).uppercase(),
-                        style = MaterialTheme.typography.displaySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                }
-            }
-
-            if (callState is CallState.Incoming) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CallActionCircle(
-                        icon = Icons.Default.CallEnd,
-                        label = stringResource(R.string.decline_call),
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = Color.White,
-                        onClick = onReject,
-                        testTag = "decline_call_button"
-                    )
-                    CallActionCircle(
-                        icon = Icons.Default.PhoneInTalk,
-                        label = stringResource(R.string.accept_call),
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                        onClick = onAccept,
-                        testTag = "accept_call_button"
-                    )
-                }
-            } else {
-                val isMuted = (callState as? CallState.Connected)?.isMuted == true
-                val isSpeakerOn = (callState as? CallState.Connected)?.isSpeakerOn == true
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (callState is CallState.Connected) {
-                        CallToggleCircle(
-                            icon = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
-                            label = if (isMuted) stringResource(R.string.unmute_mic) else stringResource(R.string.mute_mic),
-                            active = isMuted,
-                            onClick = onToggleMute,
-                            testTag = "mute_call_button"
-                        )
-                    }
-                    CallActionCircle(
-                        icon = Icons.Default.CallEnd,
-                        label = stringResource(R.string.end_call),
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = Color.White,
-                        onClick = onEndCall,
-                        testTag = "end_call_button"
-                    )
-                    if (callState is CallState.Connected) {
-                        CallToggleCircle(
-                            icon = Icons.AutoMirrored.Filled.VolumeUp,
-                            label = if (isSpeakerOn) stringResource(R.string.speaker_on) else stringResource(R.string.speaker_off),
-                            active = isSpeakerOn,
-                            onClick = onToggleSpeaker,
-                            testTag = "speaker_call_button"
-                        )
+                    Surface(
+                        shape = RoundedCornerShape(28.dp),
+                        color = if (showVideoSurface) Color.Black.copy(alpha = 0.52f) else Color.Transparent
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (callState is CallState.Connected) {
+                                CallToggleCircle(
+                                    icon = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                                    label = if (isMuted) stringResource(R.string.unmute_mic) else stringResource(R.string.mute_mic),
+                                    active = isMuted,
+                                    onClick = onToggleMute,
+                                    testTag = "mute_call_button"
+                                )
+                                CallToggleCircle(
+                                    icon = if (isCameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                                    label = if (isCameraOn) stringResource(R.string.camera_on_label) else stringResource(R.string.camera_off_label),
+                                    active = isCameraOn,
+                                    onClick = onToggleCamera,
+                                    testTag = "camera_call_button"
+                                )
+                            }
+                            CallActionCircle(
+                                icon = Icons.Default.CallEnd,
+                                label = stringResource(R.string.end_call),
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = Color.White,
+                                onClick = onEndCall,
+                                testTag = "end_call_button"
+                            )
+                            if (callState is CallState.Connected) {
+                                CallToggleCircle(
+                                    icon = Icons.AutoMirrored.Filled.VolumeUp,
+                                    label = if (isSpeakerOn) stringResource(R.string.speaker_on) else stringResource(R.string.speaker_off),
+                                    active = isSpeakerOn,
+                                    onClick = onToggleSpeaker,
+                                    testTag = "speaker_call_button"
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun LocalCameraPipPreview(
+    onSendVideoFrame: (ByteArray) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val executor = remember { Executors.newSingleThreadExecutor() }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                ProcessCameraProvider.getInstance(context).get().unbindAll()
+            }
+            executor.shutdown()
+        }
+    }
+
+    AndroidView(
+        factory = { ctx ->
+            val previewView = PreviewView(ctx)
+            val providerFuture = ProcessCameraProvider.getInstance(ctx)
+            providerFuture.addListener({
+                runCatching {
+                    val provider = providerFuture.get()
+                    val preview = Preview.Builder().build().also {
+                        it.surfaceProvider = previewView.surfaceProvider
+                    }
+                    @Suppress("DEPRECATION")
+                    val analysis = ImageAnalysis.Builder()
+                        .setTargetResolution(Size(320, 240))
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+
+                    var lastSentAt = 0L
+                    analysis.setAnalyzer(executor) { imageProxy ->
+                        try {
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastSentAt < 95L) return@setAnalyzer
+                            lastSentAt = now
+
+                            val rawBitmap = imageProxy.toBitmap()
+                            val rotation = imageProxy.imageInfo.rotationDegrees.toFloat()
+                            val rotated = if (rotation != 0f) {
+                                val matrix = Matrix().apply { postRotate(rotation) }
+                                Bitmap.createBitmap(
+                                    rawBitmap,
+                                    0,
+                                    0,
+                                    rawBitmap.width,
+                                    rawBitmap.height,
+                                    matrix,
+                                    true
+                                ).also { if (it !== rawBitmap) rawBitmap.recycle() }
+                            } else {
+                                rawBitmap
+                            }
+
+                            val scale = minOf(240f / rotated.width, 320f / rotated.height, 1f)
+                            val targetW = (rotated.width * scale).toInt().coerceAtLeast(64)
+                            val targetH = (rotated.height * scale).toInt().coerceAtLeast(64)
+                            val scaled = Bitmap.createScaledBitmap(rotated, targetW, targetH, true)
+                            if (scaled !== rotated) rotated.recycle()
+
+                            val baos = ByteArrayOutputStream()
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 46, baos)
+                            var bytes = baos.toByteArray()
+                            if (bytes.size > 46_000) {
+                                baos.reset()
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 30, baos)
+                                bytes = baos.toByteArray()
+                            }
+                            scaled.recycle()
+
+                            if (bytes.size in 65..48_000) {
+                                onSendVideoFrame(bytes)
+                            }
+                        } catch (_: Throwable) {
+                            // Ignore transient frame failure
+                        } finally {
+                            imageProxy.close()
+                        }
+                    }
+
+                    provider.unbindAll()
+                    val selector = if (provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)) {
+                        CameraSelector.DEFAULT_FRONT_CAMERA
+                    } else {
+                        CameraSelector.DEFAULT_BACK_CAMERA
+                    }
+                    provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+                }
+            }, ContextCompat.getMainExecutor(ctx))
+            previewView
+        },
+        modifier = modifier
+    )
 }
 
 @Composable
@@ -361,16 +586,16 @@ private fun CallActionCircle(
                 contentColor = contentColor
             ),
             modifier = Modifier
-                .size(68.dp)
+                .size(64.dp)
                 .testTag(testTag)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                modifier = Modifier.size(30.dp)
+                modifier = Modifier.size(28.dp)
             )
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
@@ -403,16 +628,16 @@ private fun CallToggleCircle(
                 }
             ),
             modifier = Modifier
-                .size(60.dp)
+                .size(56.dp)
                 .testTag(testTag)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                modifier = Modifier.size(26.dp)
+                modifier = Modifier.size(24.dp)
             )
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,

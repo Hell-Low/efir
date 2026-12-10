@@ -146,6 +146,23 @@ class ExampleUnitTest {
                 currentVersionName = "1.0"
             )
         )
-        assertEquals(4, com.example.model.MessageMediaType.entries.size)
+        assertEquals(6, com.example.model.MessageMediaType.entries.size)
+
+        val qrPayload = com.example.p2p.QrCodeHelper.buildQrPayload("G-K7M2P-9Q4WR")
+        assertEquals("ETHERP2P:G-K7M2P-9Q4WR", qrPayload)
+        assertEquals("G-K7M2P-9Q4WR", com.example.p2p.QrCodeHelper.extractInviteCode(qrPayload))
+        assertEquals("", com.example.p2p.QrCodeHelper.buildQrPayload("—"))
+
+        val room = com.example.model.GroupRoom(
+            roomId = "room-42",
+            name = "Команда",
+            memberIds = listOf("a", "b", "c")
+        )
+        assertEquals("group:room-42", room.conversationId)
+        assertTrue(com.example.model.GroupRoom.isGroupConversation(room.conversationId))
+        assertEquals("room-42", com.example.model.GroupRoom.extractRoomId(room.conversationId))
+
+        assertTrue(com.example.update.ChangelogData.releases.isNotEmpty())
+        assertTrue(com.example.update.ChangelogData.releases.first().changes.size >= 6)
     }
 }

@@ -18,7 +18,8 @@ data class PreparedMediaAttachment(
     val mimeType: String,
     val fileName: String,
     val localFile: File,
-    val bytes: ByteArray
+    val bytes: ByteArray,
+    val durationMs: Long = 0L
 )
 
 sealed interface MediaPrepareResult {
@@ -29,8 +30,8 @@ sealed interface MediaPrepareResult {
 
 object MediaTransferHelper {
 
-    const val MAX_MEDIA_BYTES = 20 * 1024 * 1024L // 20 MB
-    const val CHUNK_SIZE_BYTES = 20 * 1024 // ~27 KB in Base64, fits safely inside UDP or TCP frames
+    const val MAX_MEDIA_BYTES = 25 * 1024 * 1024L // 25 MB limit for mobile P2P
+    const val CHUNK_SIZE_BYTES = 20 * 1024
 
     fun mediaDir(context: Context): File {
         return File(context.filesDir, "p2p_media").apply {
@@ -38,7 +39,11 @@ object MediaTransferHelper {
         }
     }
 
-    fun prepareOutgoingMedia(context: Context, uri: Uri): MediaPrepareResult {
+    fun prepareOutgoingMedia(
+        context: Context,
+        uri: Uri,
+        forceDocumentMode: Boolean = false
+    ): MediaPrepareResult {
         return runCatching {
             val resolver = context.contentResolver
             val rawMime = resolver.getType(uri).orEmpty().lowercase()
@@ -46,12 +51,14 @@ object MediaTransferHelper {
             val extFromName = originalName.substringAfterLast('.', "").lowercase()
 
             val mediaType = when {
+                forceDocumentMode -> MessageMediaType.FILE
                 rawMime == "image/gif" || extFromName == "gif" -> MessageMediaType.GIF
                 rawMime.startsWith("video/") || extFromName in setOf("mp4", "mkv", "webm", "3gp", "mov") ->
                     MessageMediaType.VIDEO
                 rawMime.startsWith("image/") || extFromName in setOf("jpg", "jpeg", "png", "webp", "heic") ->
                     MessageMediaType.IMAGE
-                else -> MessageMediaType.IMAGE
+                rawMime.startsWith("audio/") -> MessageMediaType.AUDIO
+                else -> MessageMediaType.FILE
             }
 
             val rawBytes = resolver.openInputStream(uri)?.use { input ->
@@ -79,6 +86,16 @@ object MediaTransferHelper {
                     }
                     Triple(rawBytes, rawMime.ifBlank { "video/mp4" }, ext)
                 }
+                MessageMediaType.AUDIO -> {
+                    val ext = extFromName.ifBlank { "m4a" }
+                    Triple(rawBytes, rawMime.ifBlank { "audio/mp4" }, ext)
+                }
+                MessageMediaType.FILE -> {
+                    val ext = extFromName.ifBlank {
+                        MimeTypeMap.getSingleton().getExtensionFromMimeType(rawMime) ?: "bin"
+                    }
+                    Triple(rawBytes, rawMime.ifBlank { "application/octet-stream" }, ext)
+                }
                 MessageMediaType.TEXT -> return MediaPrepareResult.Failed
             }
 
@@ -105,6 +122,29 @@ object MediaTransferHelper {
         }
     }
 
+    fun prepareVoiceAttachment(
+        file: File,
+        durationMs: Long
+    ): MediaPrepareResult {
+        return runCatching {
+            if (!file.exists() || file.length() <= 0L) return MediaPrepareResult.Failed
+            if (file.length() > MAX_MEDIA_BYTES) return MediaPrepareResult.TooLarge
+            val bytes = file.readBytes()
+            MediaPrepareResult.Ready(
+                PreparedMediaAttachment(
+                    mediaType = MessageMediaType.AUDIO,
+                    mimeType = "audio/mp4",
+                    fileName = file.name,
+                    localFile = file,
+                    bytes = bytes,
+                    durationMs = durationMs
+                )
+            )
+        }.getOrElse {
+            MediaPrepareResult.Failed
+        }
+    }
+
     fun saveIncomingMedia(
         context: Context,
         transferId: String,
@@ -116,7 +156,9 @@ object MediaTransferHelper {
         val ext = fileName.substringAfterLast('.', "").lowercase().ifBlank {
             when (mediaType) {
                 MessageMediaType.GIF -> "gif"
+                MessageMediaType.AUDIO -> "m4a"
                 MessageMediaType.VIDEO -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "mp4"
+                MessageMediaType.FILE -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                 else -> "jpg"
             }
         }

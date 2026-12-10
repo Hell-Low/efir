@@ -26,14 +26,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.NewReleases
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -42,13 +47,19 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +73,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.ChatMessage
+import com.example.model.GroupRoom
+import com.example.model.MessageMediaType
 import com.example.model.PeerConnectionState
 import com.example.model.PeerNode
 import com.example.update.GitHubUpdateState
@@ -70,8 +83,10 @@ import java.util.Date
 import java.util.Locale
 
 private data class ChatThreadItem(
-    val peerId: String,
+    val conversationId: String,
     val displayName: String,
+    val isGroup: Boolean,
+    val memberCount: Int,
     val connectionState: PeerConnectionState,
     val isTyping: Boolean,
     val unreadCount: Int,
@@ -82,33 +97,58 @@ private data class ChatThreadItem(
 @Composable
 fun ChatsTabScreen(
     peers: List<PeerNode>,
+    groups: List<GroupRoom>,
     messagesByPeer: Map<String, List<ChatMessage>>,
     updateState: GitHubUpdateState,
     onOpenChat: (String) -> Unit,
     onStartCall: (String) -> Unit,
+    onCreateGroup: (name: String, memberIds: List<String>) -> Unit,
     onConnectByCode: () -> Unit,
     onGoToNetworkTab: () -> Unit,
+    onOpenChangelog: () -> Unit,
     onOpenUpdateDialog: () -> Unit,
     onDownloadUpdate: (String) -> Unit,
     onDismissUpdateBanner: () -> Unit,
     contentPadding: PaddingValues = PaddingValues(0.dp)
 ) {
-    val threads = remember(peers, messagesByPeer) {
+    var showCreateGroupDialog by remember { mutableStateOf(false) }
+
+    val threads = remember(peers, groups, messagesByPeer) {
         val peerMap = peers.associateBy { it.id }
-        val allIds = (peers.map { it.id } + messagesByPeer.keys).distinct()
-        allIds.map { id ->
-            val peer = peerMap[id]
-            val msgs = messagesByPeer[id].orEmpty()
-            ChatThreadItem(
-                peerId = id,
-                displayName = peer?.displayName ?: "Узел-${id.take(4).uppercase()}",
-                connectionState = peer?.connectionState ?: PeerConnectionState.OFFLINE,
-                isTyping = peer?.isTyping == true,
-                unreadCount = peer?.unreadCount ?: 0,
-                lastMessage = msgs.lastOrNull()
-            )
+        val groupMap = groups.associateBy { it.conversationId }
+        val allIds = (groups.map { it.conversationId } + peers.map { it.id } + messagesByPeer.keys).distinct()
+
+        allIds.map { convId ->
+            val grp = groupMap[convId]
+            if (grp != null || GroupRoom.isGroupConversation(convId)) {
+                val msgs = messagesByPeer[convId].orEmpty()
+                ChatThreadItem(
+                    conversationId = convId,
+                    displayName = grp?.name ?: "Группа ${GroupRoom.extractRoomId(convId).take(4).uppercase()}",
+                    isGroup = true,
+                    memberCount = grp?.memberIds?.size ?: 2,
+                    connectionState = PeerConnectionState.CONNECTED,
+                    isTyping = false,
+                    unreadCount = grp?.unreadCount ?: 0,
+                    lastMessage = msgs.lastOrNull()
+                )
+            } else {
+                val peer = peerMap[convId]
+                val msgs = messagesByPeer[convId].orEmpty()
+                ChatThreadItem(
+                    conversationId = convId,
+                    displayName = peer?.displayName ?: "Узел-${convId.take(4).uppercase()}",
+                    isGroup = false,
+                    memberCount = 2,
+                    connectionState = peer?.connectionState ?: PeerConnectionState.OFFLINE,
+                    isTyping = peer?.isTyping == true,
+                    unreadCount = peer?.unreadCount ?: 0,
+                    lastMessage = msgs.lastOrNull()
+                )
+            }
         }.sortedWith(
             compareByDescending<ChatThreadItem> { it.lastMessage?.timestamp ?: 0L }
+                .thenByDescending { it.isGroup }
                 .thenByDescending { it.connectionState == PeerConnectionState.CONNECTED }
                 .thenBy { it.displayName.lowercase() }
         )
@@ -134,6 +174,28 @@ fun ChatsTabScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = { showCreateGroupDialog = true },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("create_group_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.GroupAdd,
+                            contentDescription = stringResource(R.string.create_group_action)
+                        )
+                    }
+                    IconButton(
+                        onClick = onOpenChangelog,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("chats_changelog_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.NewReleases,
+                            contentDescription = stringResource(R.string.changelog_action_cd)
+                        )
+                    }
                     IconButton(
                         onClick = onOpenUpdateDialog,
                         modifier = Modifier
@@ -193,16 +255,27 @@ fun ChatsTabScreen(
                         )
                     }
                 } else {
-                    items(threads, key = { it.peerId }) { thread ->
+                    items(threads, key = { it.conversationId }) { thread ->
                         ChatThreadCard(
                             thread = thread,
-                            onOpenChat = { onOpenChat(thread.peerId) },
-                            onStartCall = { onStartCall(thread.peerId) }
+                            onOpenChat = { onOpenChat(thread.conversationId) },
+                            onStartCall = { onStartCall(thread.conversationId) }
                         )
                     }
                 }
             }
         }
+    }
+
+    if (showCreateGroupDialog) {
+        CreateGroupDialog(
+            peers = peers,
+            onDismiss = { showCreateGroupDialog = false },
+            onCreate = { name, memberIds ->
+                showCreateGroupDialog = false
+                onCreateGroup(name, memberIds)
+            }
+        )
     }
 }
 
@@ -214,11 +287,12 @@ private fun ChatThreadCard(
 ) {
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val isConnected = thread.connectionState == PeerConnectionState.CONNECTED
-    val statusColor = when (thread.connectionState) {
-        PeerConnectionState.CONNECTED -> MaterialTheme.colorScheme.primary
-        PeerConnectionState.DISCOVERED -> MaterialTheme.colorScheme.secondary
-        PeerConnectionState.CONNECTING -> MaterialTheme.colorScheme.tertiary
-        PeerConnectionState.OFFLINE -> MaterialTheme.colorScheme.onSurfaceVariant
+    val statusColor = when {
+        thread.isGroup -> MaterialTheme.colorScheme.secondary
+        thread.connectionState == PeerConnectionState.CONNECTED -> MaterialTheme.colorScheme.primary
+        thread.connectionState == PeerConnectionState.DISCOVERED -> MaterialTheme.colorScheme.secondary
+        thread.connectionState == PeerConnectionState.CONNECTING -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Card(
@@ -226,14 +300,14 @@ private fun ChatThreadCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(
             1.dp,
-            if (isConnected) MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+            if (isConnected || thread.isGroup) statusColor.copy(alpha = 0.4f)
             else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
         ),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(20.dp))
             .clickable(onClick = onOpenChat)
-            .testTag("chat_thread_${thread.peerId}")
+            .testTag("chat_thread_${thread.conversationId}")
     ) {
         Row(
             modifier = Modifier
@@ -249,11 +323,20 @@ private fun ChatThreadCard(
                     .border(1.5.dp, statusColor, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = thread.displayName.take(2).uppercase(),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = statusColor
-                )
+                if (thread.isGroup) {
+                    Icon(
+                        imageVector = Icons.Default.Group,
+                        contentDescription = null,
+                        tint = statusColor,
+                        modifier = Modifier.size(24.dp)
+                    )
+                } else {
+                    Text(
+                        text = thread.displayName.take(2).uppercase(),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = statusColor
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.width(12.dp))
@@ -290,17 +373,24 @@ private fun ChatThreadCard(
                     val previewText = when {
                         thread.isTyping -> stringResource(R.string.typing_indicator)
                         lastMsg != null -> {
-                            val prefix = if (lastMsg.isFromMe) "Вы: " else ""
+                            val prefix = when {
+                                lastMsg.isFromMe -> "Вы: "
+                                thread.isGroup -> "${lastMsg.senderName}: "
+                                else -> ""
+                            }
                             val contentLabel = lastMsg.text.ifBlank {
                                 when (lastMsg.mediaType) {
-                                    com.example.model.MessageMediaType.IMAGE -> "📷 Фото"
-                                    com.example.model.MessageMediaType.GIF -> "🎞️ GIF"
-                                    com.example.model.MessageMediaType.VIDEO -> "🎬 Видео"
-                                    com.example.model.MessageMediaType.TEXT -> ""
+                                    MessageMediaType.IMAGE -> "📷 Фото"
+                                    MessageMediaType.GIF -> "🎞️ GIF"
+                                    MessageMediaType.VIDEO -> "🎬 Видео"
+                                    MessageMediaType.AUDIO -> "🎤 Голосовое сообщение"
+                                    MessageMediaType.FILE -> "📎 ${lastMsg.mediaFileName ?: "Файл"}"
+                                    MessageMediaType.TEXT -> ""
                                 }
                             }
                             "$prefix$contentLabel"
                         }
+                        thread.isGroup -> stringResource(R.string.group_members_count, thread.memberCount)
                         else -> stringResource(R.string.start_first_message)
                     }
                     Text(
@@ -329,26 +419,117 @@ private fun ChatThreadCard(
                 }
             }
 
-            Spacer(modifier = Modifier.width(8.dp))
-
-            FilledTonalIconButton(
-                onClick = onStartCall,
-                enabled = thread.connectionState != PeerConnectionState.OFFLINE,
-                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                ),
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("chat_thread_call_${thread.peerId}")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Call,
-                    contentDescription = stringResource(R.string.start_call)
-                )
+            if (!thread.isGroup) {
+                Spacer(modifier = Modifier.width(8.dp))
+                FilledTonalIconButton(
+                    onClick = onStartCall,
+                    enabled = thread.connectionState != PeerConnectionState.OFFLINE,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    ),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("chat_thread_call_${thread.conversationId}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Call,
+                        contentDescription = stringResource(R.string.start_call)
+                    )
+                }
             }
         }
     }
+}
+
+@Composable
+private fun CreateGroupDialog(
+    peers: List<PeerNode>,
+    onDismiss: () -> Unit,
+    onCreate: (name: String, memberIds: List<String>) -> Unit
+) {
+    var groupName by remember { mutableStateOf("") }
+    val selectedIds = remember { mutableStateListOf<String>() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.create_group_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = groupName,
+                    onValueChange = { groupName = it.take(40) },
+                    label = { Text(stringResource(R.string.create_group_name_hint)) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("create_group_name_input")
+                )
+
+                if (peers.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.create_group_no_peers),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        text = stringResource(R.string.create_group_members_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        peers.forEach { peer ->
+                            val isSelected = selectedIds.contains(peer.id)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        if (isSelected) selectedIds.remove(peer.id)
+                                        else selectedIds.add(peer.id)
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = isSelected,
+                                    onCheckedChange = { checked ->
+                                        if (checked) {
+                                            if (!selectedIds.contains(peer.id)) selectedIds.add(peer.id)
+                                        } else {
+                                            selectedIds.remove(peer.id)
+                                        }
+                                    }
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = peer.displayName,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onCreate(groupName.trim(), selectedIds.toList()) },
+                enabled = groupName.isNotBlank() && selectedIds.isNotEmpty(),
+                modifier = Modifier.testTag("confirm_create_group_button")
+            ) {
+                Text(stringResource(R.string.create_group_confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel_action))
+            }
+        }
+    )
 }
 
 @Composable

@@ -69,7 +69,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION_TAG="1.1.${{ github.run_number }}"
+          VERSION_TAG="1.2.${{ github.run_number }}"
           NOTES="Версия ${VERSION_TAG} · Сборка #${{ github.run_number }} (${{ github.sha }})"
           if gh release view latest-apk >/dev/null 2>&1; then
             gh release edit latest-apk --title "Эфир P2P v${VERSION_TAG} (Сборка #${{ github.run_number }})" --notes "$NOTES"

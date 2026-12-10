@@ -41,7 +41,11 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.NewReleases
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
@@ -108,17 +112,22 @@ fun PeersScreen(
     peers: List<PeerNode>,
     wifiDirectPeers: List<WifiDirectPeer>,
     isWifiDirectScanning: Boolean,
+    isBackgroundServiceRunning: Boolean,
     updateState: GitHubUpdateState,
     onRescanPeers: () -> Unit,
     onToggleMeshVpn: (Boolean) -> Unit,
+    onToggleBackgroundService: (Boolean) -> Unit,
     onRefreshGlobalCode: () -> Unit,
     onUpdateMeshPassphrase: (String) -> Unit,
     onStartNearbyDirect: () -> Unit,
     onConnectNearbyDevice: (String) -> Unit,
     onConnectByCode: (String) -> Unit,
+    onScanQrCode: () -> Unit,
+    onShowQrCode: (title: String, code: String) -> Unit,
     onUpdateName: (String) -> Unit,
     onOpenChat: (String) -> Unit,
     onStartCall: (String) -> Unit,
+    onOpenChangelog: () -> Unit,
     onOpenUpdateDialog: () -> Unit,
     onDownloadUpdate: (String) -> Unit,
     onDismissUpdateBanner: () -> Unit,
@@ -159,6 +168,17 @@ fun PeersScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = onOpenChangelog,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("network_changelog_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.NewReleases,
+                            contentDescription = stringResource(R.string.changelog_action_cd)
+                        )
+                    }
                     IconButton(
                         onClick = onOpenUpdateDialog,
                         modifier = Modifier
@@ -216,6 +236,7 @@ fun PeersScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         item {
+                            val globalTitle = stringResource(R.string.global_code_label)
                             MeshVpnControlCard(
                                 meshVpnState = meshVpnState,
                                 onToggleMeshVpn = onToggleMeshVpn,
@@ -226,10 +247,16 @@ fun PeersScreen(
                                         clipboardManager.setText(AnnotatedString(meshVpnState.globalInviteCode))
                                         onShowMessage("Глобальный код ${meshVpnState.globalInviteCode} скопирован")
                                     }
+                                },
+                                onShowQrGlobalCode = {
+                                    if (meshVpnState.globalInviteCode.isNotBlank()) {
+                                        onShowQrCode(globalTitle, meshVpnState.globalInviteCode)
+                                    }
                                 }
                             )
                         }
                         item {
+                            val localTitle = stringResource(R.string.invite_code_label)
                             LocalNodeServerCard(
                                 localNode = localNode,
                                 isWifiDirectScanning = isWifiDirectScanning,
@@ -240,9 +267,22 @@ fun PeersScreen(
                                         onShowMessage("Код $code скопирован")
                                     }
                                 },
+                                onShowQrCode = {
+                                    val code = localNode.inviteCode
+                                    if (code != "—") {
+                                        onShowQrCode(localTitle, code)
+                                    }
+                                },
+                                onScanQrCode = onScanQrCode,
                                 onEditName = { showEditNameDialog = true },
                                 onStartNearbyDirect = onStartNearbyDirect,
                                 onConnectByCode = { showConnectDialog = true }
+                            )
+                        }
+                        item {
+                            BackgroundServiceCard(
+                                isRunning = isBackgroundServiceRunning,
+                                onToggle = onToggleBackgroundService
                             )
                         }
                     }
@@ -283,6 +323,7 @@ fun PeersScreen(
                     }
 
                     item {
+                        val globalTitle = stringResource(R.string.global_code_label)
                         MeshVpnControlCard(
                             meshVpnState = meshVpnState,
                             onToggleMeshVpn = onToggleMeshVpn,
@@ -293,11 +334,17 @@ fun PeersScreen(
                                     clipboardManager.setText(AnnotatedString(meshVpnState.globalInviteCode))
                                     onShowMessage("Глобальный код ${meshVpnState.globalInviteCode} скопирован")
                                 }
+                            },
+                            onShowQrGlobalCode = {
+                                if (meshVpnState.globalInviteCode.isNotBlank()) {
+                                    onShowQrCode(globalTitle, meshVpnState.globalInviteCode)
+                                }
                             }
                         )
                     }
 
                     item {
+                        val localTitle = stringResource(R.string.invite_code_label)
                         LocalNodeServerCard(
                             localNode = localNode,
                             isWifiDirectScanning = isWifiDirectScanning,
@@ -308,9 +355,23 @@ fun PeersScreen(
                                     onShowMessage("Код $code скопирован")
                                 }
                             },
+                            onShowQrCode = {
+                                val code = localNode.inviteCode
+                                if (code != "—") {
+                                    onShowQrCode(localTitle, code)
+                                }
+                            },
+                            onScanQrCode = onScanQrCode,
                             onEditName = { showEditNameDialog = true },
                             onStartNearbyDirect = onStartNearbyDirect,
                             onConnectByCode = { showConnectDialog = true }
+                        )
+                    }
+
+                    item {
+                        BackgroundServiceCard(
+                            isRunning = isBackgroundServiceRunning,
+                            onToggle = onToggleBackgroundService
                         )
                     }
 
@@ -394,7 +455,8 @@ private fun MeshVpnControlCard(
     onToggleMeshVpn: (Boolean) -> Unit,
     onRefreshGlobalCode: () -> Unit,
     onEditPassphrase: () -> Unit,
-    onCopyGlobalCode: () -> Unit
+    onCopyGlobalCode: () -> Unit,
+    onShowQrGlobalCode: () -> Unit
 ) {
     val active = meshVpnState.isVpnTunnelActive
     Card(
@@ -532,6 +594,18 @@ private fun MeshVpnControlCard(
                             )
                         }
                         if (meshVpnState.globalInviteCode.isNotBlank()) {
+                            IconButton(
+                                onClick = onShowQrGlobalCode,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("qr_global_code_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.QrCode2,
+                                    contentDescription = stringResource(R.string.show_qr_cd),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                             FilledTonalIconButton(
                                 onClick = onCopyGlobalCode,
                                 modifier = Modifier
@@ -592,6 +666,8 @@ private fun LocalNodeServerCard(
     localNode: LocalNodeInfo,
     isWifiDirectScanning: Boolean,
     onCopyCode: () -> Unit,
+    onShowQrCode: () -> Unit,
+    onScanQrCode: () -> Unit,
     onEditName: () -> Unit,
     onStartNearbyDirect: () -> Unit,
     onConnectByCode: () -> Unit
@@ -730,17 +806,32 @@ private fun LocalNodeServerCard(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
-                    FilledTonalIconButton(
-                        onClick = onCopyCode,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("copy_code_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ContentCopy,
-                            contentDescription = stringResource(R.string.copy_code),
-                            modifier = Modifier.size(20.dp)
-                        )
+                    Row {
+                        IconButton(
+                            onClick = onShowQrCode,
+                            enabled = localNode.inviteCode != "—",
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("qr_local_code_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.QrCode2,
+                                contentDescription = stringResource(R.string.show_qr_cd),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        FilledTonalIconButton(
+                            onClick = onCopyCode,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("copy_code_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ContentCopy,
+                                contentDescription = stringResource(R.string.copy_code),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -763,7 +854,7 @@ private fun LocalNodeServerCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
                     onClick = onStartNearbyDirect,
@@ -807,6 +898,91 @@ private fun LocalNodeServerCard(
                     )
                 }
             }
+
+            OutlinedButton(
+                onClick = onScanQrCode,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("scan_qr_button"),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.QrCodeScanner,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(text = stringResource(R.string.scan_qr_action))
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackgroundServiceCard(
+    isRunning: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("background_service_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isRunning) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.NotificationsActive,
+                        contentDescription = null,
+                        tint = if (isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = stringResource(R.string.background_service_title),
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = if (isRunning) {
+                            stringResource(R.string.background_service_active)
+                        } else {
+                            stringResource(R.string.background_service_off)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Switch(
+                checked = isRunning,
+                onCheckedChange = onToggle,
+                modifier = Modifier.testTag("background_service_switch")
+            )
         }
     }
 }
