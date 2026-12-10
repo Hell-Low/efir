@@ -146,5 +146,6 @@ class ExampleUnitTest {
                 currentVersionName = "1.0"
             )
         )
+        assertEquals(4, com.example.model.MessageMediaType.entries.size)
     }
 }

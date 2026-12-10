@@ -1,12 +1,14 @@
 package com.example.p2p
 
 import android.content.Context
+import android.net.Uri
 import android.util.Log
 import com.example.audio.VoiceCallEngine
 import com.example.model.CallState
 import com.example.model.ChatMessage
 import com.example.model.LocalNodeInfo
 import com.example.model.MeshGossipEntry
+import com.example.model.MessageMediaType
 import com.example.model.P2pPacket
 import com.example.model.PeerConnectionState
 import com.example.model.PeerNode
@@ -83,6 +85,7 @@ class P2pNodeEngine(context: Context) {
 
     private val sessions = ConcurrentHashMap<String, PeerSession>()
     private val typingClearJobs = ConcurrentHashMap<String, Job>()
+    private val pendingIncomingMedia = ConcurrentHashMap<String, IncomingMediaBuffer>()
 
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
@@ -399,6 +402,79 @@ class P2pNodeEngine(context: Context) {
             )
             if (!sendPacketToPeer(peerId, packet)) {
                 _events.tryEmit("Нет активного маршрута к узлу")
+            }
+        }
+    }
+
+    fun sendMediaMessage(peerId: String, uri: Uri, caption: String = "") {
+        scope.launch {
+            when (val prepared = MediaTransferHelper.prepareOutgoingMedia(appContext, uri)) {
+                is MediaPrepareResult.TooLarge -> {
+                    _events.tryEmit("Файл слишком большой для P2P-передачи (максимум 20 МБ)")
+                }
+                is MediaPrepareResult.Failed -> {
+                    _events.tryEmit("Не удалось прочитать выбранный файл")
+                }
+                is MediaPrepareResult.Ready -> {
+                    val att = prepared.attachment
+                    val me = _localNode.value
+                    val msgId = UUID.randomUUID().toString()
+                    val transferId = UUID.randomUUID().toString()
+                    val timestamp = System.currentTimeMillis()
+
+                    val localMsg = ChatMessage(
+                        id = msgId,
+                        peerId = peerId,
+                        senderId = me.nodeId,
+                        senderName = me.displayName,
+                        text = caption.trim(),
+                        timestamp = timestamp,
+                        isFromMe = true,
+                        delivered = false,
+                        mediaType = att.mediaType,
+                        mediaLocalPath = att.localFile.absolutePath,
+                        mediaMimeType = att.mimeType,
+                        mediaFileName = att.fileName,
+                        mediaSizeBytes = att.bytes.size.toLong()
+                    )
+                    appendMessage(peerId, localMsg)
+
+                    val chunkSize = MediaTransferHelper.CHUNK_SIZE_BYTES
+                    val totalChunks = maxOf(1, (att.bytes.size + chunkSize - 1) / chunkSize)
+                    val initPacket = P2pPacket.MediaInit(
+                        messageId = msgId,
+                        transferId = transferId,
+                        senderId = me.nodeId,
+                        senderName = me.displayName,
+                        mediaType = att.mediaType,
+                        mimeType = att.mimeType,
+                        fileName = att.fileName,
+                        totalBytes = att.bytes.size.toLong(),
+                        totalChunks = totalChunks,
+                        timestamp = timestamp,
+                        caption = caption.trim()
+                    )
+                    if (!sendPacketToPeer(peerId, initPacket)) {
+                        _events.tryEmit("Нет активного маршрута к узлу")
+                        return@launch
+                    }
+
+                    var offset = 0
+                    for (idx in 0 until totalChunks) {
+                        val len = minOf(chunkSize, att.bytes.size - offset)
+                        val chunkB64 = if (len > 0) {
+                            MediaTransferHelper.encodeChunk(att.bytes, offset, len)
+                        } else {
+                            ""
+                        }
+                        offset += len
+                        if (!sendPacketToPeer(peerId, P2pPacket.MediaChunk(transferId, idx, chunkB64))) {
+                            _events.tryEmit("Передача файла прервана")
+                            return@launch
+                        }
+                        if (totalChunks > 1) delay(4L)
+                    }
+                }
             }
         }
     }
@@ -723,6 +799,52 @@ class P2pNodeEngine(context: Context) {
                 reply(P2pPacket.DeliveryAck(packet.messageId))
             }
 
+            is P2pPacket.MediaInit -> {
+                if (packet.totalChunks in 1..2048 && packet.totalBytes in 0L..MediaTransferHelper.MAX_MEDIA_BYTES) {
+                    pendingIncomingMedia[packet.transferId] = IncomingMediaBuffer(
+                        init = packet,
+                        senderPeerId = senderPeerId
+                    )
+                }
+            }
+
+            is P2pPacket.MediaChunk -> {
+                val buffer = pendingIncomingMedia[packet.transferId] ?: return
+                val decoded = MediaTransferHelper.decodeChunk(packet.dataBase64) ?: return
+                val assembled = buffer.addChunk(packet.chunkIndex, decoded)
+                if (assembled != null) {
+                    pendingIncomingMedia.remove(packet.transferId)
+                    val init = buffer.init
+                    val savedFile = MediaTransferHelper.saveIncomingMedia(
+                        context = appContext,
+                        transferId = init.transferId,
+                        mediaType = init.mediaType,
+                        mimeType = init.mimeType,
+                        fileName = init.fileName,
+                        bytes = assembled
+                    )
+                    val msg = ChatMessage(
+                        id = init.messageId,
+                        peerId = buffer.senderPeerId,
+                        senderId = init.senderId,
+                        senderName = init.senderName,
+                        text = init.caption,
+                        timestamp = init.timestamp,
+                        isFromMe = false,
+                        delivered = true,
+                        mediaType = init.mediaType,
+                        mediaLocalPath = savedFile.absolutePath,
+                        mediaMimeType = init.mimeType,
+                        mediaFileName = init.fileName,
+                        mediaSizeBytes = assembled.size.toLong()
+                    )
+                    appendMessage(buffer.senderPeerId, msg)
+                    incrementUnread(buffer.senderPeerId)
+                    clearTyping(buffer.senderPeerId)
+                    reply(P2pPacket.DeliveryAck(init.messageId))
+                }
+            }
+
             is P2pPacket.DeliveryAck -> {
                 markMessageDelivered(senderPeerId, packet.messageId)
             }
@@ -999,6 +1121,30 @@ class P2pNodeEngine(context: Context) {
             if (closed) return
             closed = true
             runCatching { socket.close() }
+        }
+    }
+
+    private class IncomingMediaBuffer(
+        val init: P2pPacket.MediaInit,
+        val senderPeerId: String
+    ) {
+        private val chunks = arrayOfNulls<ByteArray>(init.totalChunks)
+        private var receivedCount = 0
+
+        @Synchronized
+        fun addChunk(index: Int, data: ByteArray): ByteArray? {
+            if (index !in chunks.indices) return null
+            if (chunks[index] == null) {
+                chunks[index] = data
+                receivedCount++
+            }
+            if (receivedCount < init.totalChunks) return null
+            val out = java.io.ByteArrayOutputStream()
+            for (part in chunks) {
+                if (part == null) return null
+                out.write(part)
+            }
+            return out.toByteArray()
         }
     }
 

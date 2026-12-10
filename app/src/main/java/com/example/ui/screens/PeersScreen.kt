@@ -1345,11 +1345,9 @@ private fun MeshPassphraseDialog(
 fun GitHubUpdateDialog(
     updateState: GitHubUpdateState,
     onDismiss: () -> Unit,
-    onCheckUpdates: (String) -> Unit,
+    onCheckUpdates: () -> Unit,
     onDownloadUpdate: (String) -> Unit
 ) {
-    var repoInput by remember(updateState.repoSlug) { mutableStateOf(updateState.repoSlug) }
-
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(text = stringResource(R.string.updates_title)) },
@@ -1364,17 +1362,6 @@ fun GitHubUpdateDialog(
                     text = buildInfo,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                OutlinedTextField(
-                    value = repoInput,
-                    onValueChange = { repoInput = it.take(120) },
-                    label = { Text(stringResource(R.string.updates_repo_label)) },
-                    placeholder = { Text(stringResource(R.string.updates_repo_hint)) },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("github_repo_input")
                 )
 
                 when {
@@ -1433,7 +1420,7 @@ fun GitHubUpdateDialog(
                     }
                     updateState.repoSlug.isBlank() -> {
                         Text(
-                            text = stringResource(R.string.updates_repo_missing),
+                            text = stringResource(R.string.updates_auto_not_configured),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1449,10 +1436,10 @@ fun GitHubUpdateDialog(
                 ) {
                     Text(stringResource(R.string.updates_download_apk))
                 }
-            } else {
+            } else if (updateState.repoSlug.isNotBlank()) {
                 Button(
-                    onClick = { onCheckUpdates(repoInput) },
-                    enabled = repoInput.isNotBlank() && !updateState.isChecking,
+                    onClick = onCheckUpdates,
+                    enabled = !updateState.isChecking,
                     modifier = Modifier.testTag("check_updates_button")
                 ) {
                     Text(stringResource(R.string.updates_check_now))
@@ -1461,10 +1448,10 @@ fun GitHubUpdateDialog(
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (updateState.availableUpdate != null) {
+                if (updateState.availableUpdate != null && updateState.repoSlug.isNotBlank()) {
                     TextButton(
-                        onClick = { onCheckUpdates(repoInput) },
-                        enabled = repoInput.isNotBlank() && !updateState.isChecking
+                        onClick = onCheckUpdates,
+                        enabled = !updateState.isChecking
                     ) {
                         Text(stringResource(R.string.updates_check_now))
                     }

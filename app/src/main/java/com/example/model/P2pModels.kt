@@ -11,6 +11,13 @@ enum class PeerConnectionState {
     OFFLINE
 }
 
+enum class MessageMediaType {
+    TEXT,
+    IMAGE,
+    GIF,
+    VIDEO
+}
+
 data class LocalNodeInfo(
     val nodeId: String = "",
     val displayName: String = "",
@@ -62,7 +69,12 @@ data class ChatMessage(
     val text: String,
     val timestamp: Long,
     val isFromMe: Boolean,
-    val delivered: Boolean = false
+    val delivered: Boolean = false,
+    val mediaType: MessageMediaType = MessageMediaType.TEXT,
+    val mediaLocalPath: String? = null,
+    val mediaMimeType: String? = null,
+    val mediaFileName: String? = null,
+    val mediaSizeBytes: Long = 0L
 )
 
 sealed class CallState {
@@ -129,6 +141,48 @@ sealed class P2pPacket {
             put("senderName", senderName)
             put("text", text)
             put("timestamp", timestamp)
+        }.toString()
+    }
+
+    data class MediaInit(
+        val messageId: String,
+        val transferId: String,
+        val senderId: String,
+        val senderName: String,
+        val mediaType: MessageMediaType,
+        val mimeType: String,
+        val fileName: String,
+        val totalBytes: Long,
+        val totalChunks: Int,
+        val timestamp: Long,
+        val caption: String = ""
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_MEDIA_INIT)
+            put("messageId", messageId)
+            put("transferId", transferId)
+            put("senderId", senderId)
+            put("senderName", senderName)
+            put("mediaType", mediaType.name)
+            put("mimeType", mimeType)
+            put("fileName", fileName)
+            put("totalBytes", totalBytes)
+            put("totalChunks", totalChunks)
+            put("timestamp", timestamp)
+            put("caption", caption)
+        }.toString()
+    }
+
+    data class MediaChunk(
+        val transferId: String,
+        val chunkIndex: Int,
+        val dataBase64: String
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_MEDIA_CHUNK)
+            put("transferId", transferId)
+            put("chunkIndex", chunkIndex)
+            put("dataBase64", dataBase64)
         }.toString()
     }
 
@@ -234,6 +288,8 @@ sealed class P2pPacket {
     companion object {
         const val TYPE_HELLO = "HELLO"
         const val TYPE_TEXT = "TEXT"
+        const val TYPE_MEDIA_INIT = "MEDIA_INIT"
+        const val TYPE_MEDIA_CHUNK = "MEDIA_CHUNK"
         const val TYPE_ACK = "ACK"
         const val TYPE_TYPING = "TYPING"
         const val TYPE_CALL_INVITE = "CALL_INVITE"
@@ -259,6 +315,29 @@ sealed class P2pPacket {
                         senderName = json.optString("senderName", "Узел"),
                         text = json.getString("text"),
                         timestamp = json.optLong("timestamp", System.currentTimeMillis())
+                    )
+                    TYPE_MEDIA_INIT -> {
+                        val parsedMedia = runCatching {
+                            MessageMediaType.valueOf(json.optString("mediaType", "IMAGE"))
+                        }.getOrDefault(MessageMediaType.IMAGE)
+                        MediaInit(
+                            messageId = json.getString("messageId"),
+                            transferId = json.getString("transferId"),
+                            senderId = json.getString("senderId"),
+                            senderName = json.optString("senderName", "Узел"),
+                            mediaType = parsedMedia,
+                            mimeType = json.optString("mimeType", "application/octet-stream"),
+                            fileName = json.optString("fileName", "media"),
+                            totalBytes = json.optLong("totalBytes", 0L),
+                            totalChunks = json.optInt("totalChunks", 0),
+                            timestamp = json.optLong("timestamp", System.currentTimeMillis()),
+                            caption = json.optString("caption", "")
+                        )
+                    }
+                    TYPE_MEDIA_CHUNK -> MediaChunk(
+                        transferId = json.getString("transferId"),
+                        chunkIndex = json.getInt("chunkIndex"),
+                        dataBase64 = json.getString("dataBase64")
                     )
                     TYPE_ACK -> DeliveryAck(
                         messageId = json.getString("messageId")

@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
@@ -36,7 +37,7 @@ class EtherViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _updateState = MutableStateFlow(
         GitHubUpdateState(
-            repoSlug = GitHubUpdateChecker.getConfiguredRepo(application),
+            repoSlug = GitHubUpdateChecker.getConfiguredRepo(),
             currentBuildNumber = BuildConfig.GITHUB_BUILD_NUMBER,
             currentVersionName = BuildConfig.VERSION_NAME
         )
@@ -46,34 +47,20 @@ class EtherViewModel(application: Application) : AndroidViewModel(application) {
     init {
         nodeEngine.startNode()
         if (_updateState.value.repoSlug.isNotBlank()) {
-            checkForGitHubUpdates(repoInput = null, isAutoCheck = true)
+            checkForGitHubUpdates(isAutoCheck = true)
         }
     }
 
-    fun checkForGitHubUpdates(repoInput: String? = null, isAutoCheck: Boolean = false) {
+    fun checkForGitHubUpdates(isAutoCheck: Boolean = false) {
         val context = getApplication<Application>()
-        val targetSlug = if (!repoInput.isNullOrBlank()) {
-            val saved = GitHubUpdateChecker.saveConfiguredRepo(context, repoInput)
-            if (saved == null) {
-                _updateState.update {
-                    it.copy(
-                        isChecking = false,
-                        errorMessage = "Неверный формат репозитория. Пример: user/ether-p2p"
-                    )
-                }
-                return
-            }
-            saved
-        } else {
-            GitHubUpdateChecker.getConfiguredRepo(context)
-        }
-
+        val targetSlug = GitHubUpdateChecker.getConfiguredRepo()
         if (targetSlug.isBlank()) {
             if (!isAutoCheck) {
                 _updateState.update {
                     it.copy(
                         isChecking = false,
-                        errorMessage = "Укажите репозиторий GitHub в формате owner/repo"
+                        errorMessage = null,
+                        upToDateChecked = false
                     )
                 }
             }
@@ -90,7 +77,7 @@ class EtherViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
-            when (val result = GitHubUpdateChecker.checkForUpdates(context, targetSlug)) {
+            when (val result = GitHubUpdateChecker.checkForUpdates(context)) {
                 is UpdateCheckResult.UpdateAvailable -> {
                     val dismissed = isAutoCheck &&
                         GitHubUpdateChecker.isReleaseDismissed(context, result.release.assetId)
@@ -159,6 +146,9 @@ class EtherViewModel(application: Application) : AndroidViewModel(application) {
     fun markPeerRead(peerId: String) = nodeEngine.markPeerRead(peerId)
 
     fun sendTextMessage(peerId: String, text: String) = nodeEngine.sendTextMessage(peerId, text)
+
+    fun sendMediaMessage(peerId: String, uri: Uri, caption: String = "") =
+        nodeEngine.sendMediaMessage(peerId, uri, caption)
 
     fun sendTyping(peerId: String, isTyping: Boolean) = nodeEngine.sendTyping(peerId, isTyping)
 

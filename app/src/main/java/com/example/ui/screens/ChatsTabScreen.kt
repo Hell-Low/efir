@@ -286,11 +286,20 @@ private fun ChatThreadCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth()
                 ) {
+                    val lastMsg = thread.lastMessage
                     val previewText = when {
                         thread.isTyping -> stringResource(R.string.typing_indicator)
-                        thread.lastMessage != null -> {
-                            val prefix = if (thread.lastMessage.isFromMe) "Вы: " else ""
-                            "$prefix${thread.lastMessage.text}"
+                        lastMsg != null -> {
+                            val prefix = if (lastMsg.isFromMe) "Вы: " else ""
+                            val contentLabel = lastMsg.text.ifBlank {
+                                when (lastMsg.mediaType) {
+                                    com.example.model.MessageMediaType.IMAGE -> "📷 Фото"
+                                    com.example.model.MessageMediaType.GIF -> "🎞️ GIF"
+                                    com.example.model.MessageMediaType.VIDEO -> "🎬 Видео"
+                                    com.example.model.MessageMediaType.TEXT -> ""
+                                }
+                            }
+                            "$prefix$contentLabel"
                         }
                         else -> stringResource(R.string.start_first_message)
                     }

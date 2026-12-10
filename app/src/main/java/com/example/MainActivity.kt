@@ -13,6 +13,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -488,11 +489,24 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
                     viewModel.markPeerRead(peerId)
                 }
 
+                val mediaPickerLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.PickVisualMedia()
+                ) { uri ->
+                    if (uri != null) {
+                        viewModel.sendMediaMessage(peerId, uri)
+                    }
+                }
+
                 ChatScreen(
                     peer = peer,
                     messages = messages,
                     onBack = { navController.popBackStack() },
                     onSendMessage = { text -> viewModel.sendTextMessage(peerId, text) },
+                    onPickMedia = {
+                        mediaPickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                        )
+                    },
                     onTypingChanged = { typing -> viewModel.sendTyping(peerId, typing) },
                     onStartVoiceCall = {
                         runWithMicPermission {
@@ -538,7 +552,7 @@ fun EtherApp(viewModel: EtherViewModel = viewModel()) {
         GitHubUpdateDialog(
             updateState = updateState,
             onDismiss = { showUpdateDialog = false },
-            onCheckUpdates = { repoInput -> viewModel.checkForGitHubUpdates(repoInput) },
+            onCheckUpdates = { viewModel.checkForGitHubUpdates() },
             onDownloadUpdate = { url ->
                 showUpdateDialog = false
                 openApkDownloadUrl(url)

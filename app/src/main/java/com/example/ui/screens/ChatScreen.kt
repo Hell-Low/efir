@@ -1,7 +1,18 @@
 package com.example.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.widget.ImageView
+import android.widget.MediaController
+import android.widget.VideoView
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,6 +23,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -29,10 +41,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -54,21 +70,35 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
 import com.example.R
 import com.example.model.ChatMessage
+import com.example.model.MessageMediaType
 import com.example.model.PeerConnectionState
 import com.example.model.PeerNode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -80,10 +110,12 @@ fun ChatScreen(
     messages: List<ChatMessage>,
     onBack: () -> Unit,
     onSendMessage: (String) -> Unit,
+    onPickMedia: () -> Unit,
     onTypingChanged: (Boolean) -> Unit,
     onStartVoiceCall: () -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
+    var previewMediaMessage by remember { mutableStateOf<ChatMessage?>(null) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(messages.size) {
@@ -202,10 +234,22 @@ fun ChatScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    FilledTonalIconButton(
+                        onClick = onPickMedia,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("attach_media_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AddPhotoAlternate,
+                            contentDescription = stringResource(R.string.attach_media_cd)
+                        )
+                    }
+
                     OutlinedTextField(
                         value = draft,
                         onValueChange = { draft = it },
@@ -279,11 +323,22 @@ fun ChatScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(messages, key = { it.id }) { msg ->
-                        MessageBubble(message = msg)
+                        MessageBubble(
+                            message = msg,
+                            onOpenMedia = { previewMediaMessage = msg }
+                        )
                     }
                 }
             }
         }
+    }
+
+    val mediaToPreview = previewMediaMessage
+    if (mediaToPreview != null && !mediaToPreview.mediaLocalPath.isNullOrBlank()) {
+        MediaViewerDialog(
+            message = mediaToPreview,
+            onDismiss = { previewMediaMessage = null }
+        )
     }
 }
 
@@ -327,7 +382,10 @@ private fun EmptyChatBanner(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun MessageBubble(message: ChatMessage) {
+private fun MessageBubble(
+    message: ChatMessage,
+    onOpenMedia: () -> Unit
+) {
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val formattedTime = remember(message.timestamp) {
         timeFormatter.format(Date(message.timestamp))
@@ -352,20 +410,43 @@ private fun MessageBubble(message: ChatMessage) {
             modifier = Modifier.widthIn(max = 310.dp)
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
-            ) {
-                Text(
-                    text = message.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = if (message.isFromMe) {
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    }
+                modifier = Modifier.padding(
+                    horizontal = if (message.mediaType == MessageMediaType.TEXT) 14.dp else 8.dp,
+                    vertical = if (message.mediaType == MessageMediaType.TEXT) 9.dp else 8.dp
                 )
+            ) {
+                if (message.mediaType != MessageMediaType.TEXT && !message.mediaLocalPath.isNullOrBlank()) {
+                    MediaAttachmentPreview(
+                        message = message,
+                        onClick = onOpenMedia
+                    )
+                    if (message.text.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
+
+                if (message.text.isNotBlank()) {
+                    Text(
+                        text = message.text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = if (message.isFromMe) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        modifier = if (message.mediaType != MessageMediaType.TEXT) {
+                            Modifier.padding(horizontal = 6.dp)
+                        } else {
+                            Modifier
+                        }
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(
-                    modifier = Modifier.align(Alignment.End),
+                    modifier = Modifier
+                        .align(Alignment.End)
+                        .padding(horizontal = if (message.mediaType != MessageMediaType.TEXT) 6.dp else 0.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -391,6 +472,243 @@ private fun MessageBubble(message: ChatMessage) {
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaAttachmentPreview(
+    message: ChatMessage,
+    onClick: () -> Unit
+) {
+    val file = remember(message.mediaLocalPath) { File(message.mediaLocalPath.orEmpty()) }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 140.dp, max = 240.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.Black.copy(alpha = 0.25f))
+            .clickable(onClick = onClick)
+            .testTag("media_bubble_${message.id}"),
+        contentAlignment = Alignment.Center
+    ) {
+        when (message.mediaType) {
+            MessageMediaType.IMAGE -> {
+                AsyncImage(
+                    model = file,
+                    contentDescription = stringResource(R.string.media_image_label),
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(210.dp)
+                )
+            }
+
+            MessageMediaType.GIF -> {
+                AnimatedGifView(
+                    file = file,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(210.dp)
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color.Black.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.media_gif_label),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            MessageMediaType.VIDEO -> {
+                val thumbnail by produceState<Bitmap?>(initialValue = null, key1 = file.absolutePath) {
+                    value = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val retriever = MediaMetadataRetriever()
+                            try {
+                                retriever.setDataSource(file.absolutePath)
+                                retriever.getFrameAtTime(0)
+                            } finally {
+                                retriever.release()
+                            }
+                        }.getOrNull()
+                    }
+                }
+                if (thumbnail != null) {
+                    Image(
+                        bitmap = thumbnail!!.asImageBitmap(),
+                        contentDescription = stringResource(R.string.media_video_label),
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(210.dp)
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(180.dp)
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Videocam,
+                            contentDescription = null,
+                            modifier = Modifier.size(42.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(54.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.62f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = stringResource(R.string.media_video_label),
+                        tint = Color.White,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+                val sizeMb = String.format(Locale.US, "%.1f МБ", message.mediaSizeBytes / (1024f * 1024f))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color.Black.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = "${stringResource(R.string.media_video_label)} · $sizeMb",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            MessageMediaType.TEXT -> {}
+        }
+    }
+}
+
+@Composable
+private fun AnimatedGifView(
+    file: File,
+    modifier: Modifier = Modifier
+) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        AndroidView(
+            factory = { ctx ->
+                ImageView(ctx).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                }
+            },
+            update = { imageView ->
+                runCatching {
+                    val source = ImageDecoder.createSource(file)
+                    val drawable = ImageDecoder.decodeDrawable(source)
+                    imageView.setImageDrawable(drawable)
+                    if (drawable is AnimatedImageDrawable) {
+                        drawable.start()
+                    }
+                }
+            },
+            modifier = modifier
+        )
+    } else {
+        AsyncImage(
+            model = file,
+            contentDescription = stringResource(R.string.media_gif_label),
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+    }
+}
+
+@Composable
+private fun MediaViewerDialog(
+    message: ChatMessage,
+    onDismiss: () -> Unit
+) {
+    val file = remember(message.mediaLocalPath) { File(message.mediaLocalPath.orEmpty()) }
+    val context = LocalContext.current
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.94f)),
+            contentAlignment = Alignment.Center
+        ) {
+            when (message.mediaType) {
+                MessageMediaType.IMAGE -> {
+                    AsyncImage(
+                        model = file,
+                        contentDescription = stringResource(R.string.media_image_label),
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                MessageMediaType.GIF -> {
+                    AnimatedGifView(
+                        file = file,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 240.dp, max = 560.dp)
+                    )
+                }
+                MessageMediaType.VIDEO -> {
+                    AndroidView(
+                        factory = { ctx ->
+                            VideoView(ctx).apply {
+                                val controller = MediaController(context)
+                                controller.setAnchorView(this)
+                                setMediaController(controller)
+                                setVideoURI(Uri.fromFile(file))
+                                setOnPreparedListener { mp ->
+                                    mp.isLooping = true
+                                    start()
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 240.dp, max = 560.dp)
+                    )
+                }
+                MessageMediaType.TEXT -> {}
+            }
+
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.6f))
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = stringResource(R.string.close_preview_cd),
+                    tint = Color.White
+                )
             }
         }
     }

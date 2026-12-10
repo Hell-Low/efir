@@ -83,8 +83,13 @@
     <string name="updates_check_now">Проверить</string>
     <string name="updates_checking">Проверяем релизы GitHub…</string>
     <string name="updates_up_to_date">Установлена актуальная сборка</string>
-    <string name="updates_repo_label">Репозиторий GitHub (owner/repo или ссылка)</string>
-    <string name="updates_repo_hint">Например: user/ether-p2p</string>
-    <string name="updates_repo_missing">Укажите ваш GitHub-репозиторий (owner/repo), чтобы проверять новые APK.</string>
+    <string name="updates_auto_not_configured">Автопроверка включена в сборках с GitHub Releases.</string>
     <string name="updates_later">Позже</string>
+    <string name="attach_media_cd">Прикрепить фото, GIF или видео</string>
+    <string name="media_image_label">Фото</string>
+    <string name="media_gif_label">GIF</string>
+    <string name="media_video_label">Видео</string>
+    <string name="media_too_large">Файл слишком большой для P2P-передачи (максимум 20 МБ)</string>
+    <string name="media_send_error">Не удалось прочитать выбранный файл</string>
+    <string name="close_preview_cd">Закрыть просмотр</string>
 </resources>

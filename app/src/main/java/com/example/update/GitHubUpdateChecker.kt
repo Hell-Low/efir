@@ -25,7 +25,7 @@ data class GitHubReleaseInfo(
 ) {
     val displayVersion: String
         get() = when {
-            buildNumber != null -> "Сборка #$buildNumber"
+            buildNumber != null -> "v1.1.$buildNumber (Сборка #$buildNumber)"
             tagName.isNotBlank() && tagName != "latest-apk" -> tagName
             releaseTitle.isNotBlank() -> releaseTitle
             else -> "Новая сборка"
@@ -52,25 +52,12 @@ sealed interface UpdateCheckResult {
 object GitHubUpdateChecker {
 
     private const val PREFS_NAME = "ether_update_prefs"
-    private const val KEY_GITHUB_REPO = "github_repo_slug"
     private const val KEY_DISMISSED_ASSET_ID = "dismissed_asset_id"
     private val BUILD_NUMBER_REGEX = Regex("""(?:Сборка|Build)\s*#(\d+)""", RegexOption.IGNORE_CASE)
     private val REPO_SLUG_REGEX = Regex("""^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$""")
 
-    fun getConfiguredRepo(context: Context): String {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getString(KEY_GITHUB_REPO, null)?.trim().orEmpty()
-        if (saved.isNotEmpty()) return saved
+    fun getConfiguredRepo(): String {
         return normalizeRepoSlug(BuildConfig.GITHUB_REPO).orEmpty()
-    }
-
-    fun saveConfiguredRepo(context: Context, rawInput: String): String? {
-        val normalized = normalizeRepoSlug(rawInput) ?: return null
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_GITHUB_REPO, normalized)
-            .apply()
-        return normalized
     }
 
     fun dismissRelease(context: Context, assetId: Long) {
@@ -101,13 +88,10 @@ object GitHubUpdateChecker {
         return if (REPO_SLUG_REGEX.matches(candidate)) candidate else null
     }
 
-    suspend fun checkForUpdates(
-        context: Context,
-        repoInput: String? = null
-    ): UpdateCheckResult = withContext(Dispatchers.IO) {
-        val slug = repoInput?.let(::normalizeRepoSlug)
-            ?: normalizeRepoSlug(getConfiguredRepo(context))
-            ?: return@withContext UpdateCheckResult.Failed("Репозиторий GitHub не задан")
+    suspend fun checkForUpdates(context: Context): UpdateCheckResult = withContext(Dispatchers.IO) {
+        val slug = getConfiguredRepo().ifBlank {
+            return@withContext UpdateCheckResult.Failed("Автопроверка работает только в сборках из GitHub")
+        }
 
         val apiUrl = "https://api.github.com/repos/$slug/releases?per_page=8"
         val responseBody = runCatching {
@@ -122,9 +106,9 @@ object GitHubUpdateChecker {
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     val err = when (code) {
-                        404 -> "Репозиторий или релизы не найдены ($slug)"
-                        403 -> "Превышен лимит запросов GitHub API, попробуйте позже"
-                        else -> "Ошибка GitHub API: HTTP $code"
+                        404 -> "Релизы пока не опубликованы"
+                        403 -> "Лимит запросов GitHub API, попробуйте позже"
+                        else -> "Ошибка проверки обновлений: HTTP $code"
                     }
                     return@withContext UpdateCheckResult.Failed(err)
                 }
@@ -139,7 +123,7 @@ object GitHubUpdateChecker {
         }
 
         val remote = parseReleasesJson(responseBody)
-            ?: return@withContext UpdateCheckResult.Failed("В релизах $slug пока нет APK-файла")
+            ?: return@withContext UpdateCheckResult.Failed("В релизах пока нет APK-файла")
 
         val installedTimeMs = getInstalledUpdateTimeMs(context)
         val isNewer = isRemoteUpdateNewer(
@@ -223,7 +207,6 @@ object GitHubUpdateChecker {
         }
         val referenceMs = maxOf(currentBuildTimeMs, installedTimeMs)
         if (referenceMs > 0L && remote.updatedAtMs > 0L) {
-            // 5-minute grace period so installing a freshly built APK doesn't re-trigger immediately.
             return remote.updatedAtMs > referenceMs + 300_000L
         }
         return false

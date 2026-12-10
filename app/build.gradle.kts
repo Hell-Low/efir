@@ -16,15 +16,16 @@ android {
     applicationId = "com.aistudio.etherp2p.xkmqzv"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
-
-    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
     val githubRepo = (project.findProperty("etherGithubRepo") as? String ?: "")
       .replace("\"", "")
     val githubBuildNum = (project.findProperty("etherBuildNumber") as? String)?.toIntOrNull() ?: 0
     val buildTimeMs = (project.findProperty("etherBuildTimeMs") as? String)?.toLongOrNull() ?: 0L
+
+    versionCode = if (githubBuildNum > 0) githubBuildNum + 1 else 2
+    versionName = if (githubBuildNum > 0) "1.1.$githubBuildNum" else "1.1.0"
+
+    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
     buildConfigField("String", "GITHUB_REPO", "\"$githubRepo\"")
     buildConfigField("int", "GITHUB_BUILD_NUMBER", "$githubBuildNum")
     buildConfigField("long", "GITHUB_BUILD_TIME_MS", "${buildTimeMs}L")
@@ -113,7 +114,7 @@ dependencies {
   implementation(libs.androidx.navigation.compose)
   // implementation(libs.androidx.room.ktx)
   // implementation(libs.androidx.room.runtime)
-  // implementation(libs.coil.compose)
+  implementation(libs.coil.compose)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   // Uncomment to use Firestore:
