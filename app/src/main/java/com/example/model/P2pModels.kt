@@ -1,0 +1,317 @@
+package com.example.model
+
+import com.example.p2p.NodeCodeCodec
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class PeerConnectionState {
+    DISCOVERED,
+    CONNECTING,
+    CONNECTED,
+    OFFLINE
+}
+
+data class LocalNodeInfo(
+    val nodeId: String = "",
+    val displayName: String = "",
+    val localIp: String = "0.0.0.0",
+    val tcpPort: Int = 0,
+    val udpPort: Int = 0,
+    val isServerRunning: Boolean = false,
+    val errorMessage: String? = null
+) {
+    val inviteCode: String
+        get() = NodeCodeCodec.encode(localIp, tcpPort).ifEmpty { "—" }
+}
+
+data class WifiDirectPeer(
+    val deviceAddress: String,
+    val deviceName: String,
+    val isConnected: Boolean = false,
+    val isInvited: Boolean = false
+)
+
+data class MeshGossipEntry(
+    val nodeId: String,
+    val displayName: String,
+    val meshIp: String,
+    val hops: Int
+)
+
+data class PeerNode(
+    val id: String,
+    val displayName: String,
+    val host: String,
+    val tcpPort: Int,
+    val udpPort: Int = 0,
+    val meshIp: String = "",
+    val hops: Int = 1,
+    val viaNodeId: String? = null,
+    val pingMs: Long? = null,
+    val connectionState: PeerConnectionState = PeerConnectionState.DISCOVERED,
+    val lastSeenAt: Long = System.currentTimeMillis(),
+    val isTyping: Boolean = false,
+    val unreadCount: Int = 0
+)
+
+data class ChatMessage(
+    val id: String,
+    val peerId: String,
+    val senderId: String,
+    val senderName: String,
+    val text: String,
+    val timestamp: Long,
+    val isFromMe: Boolean,
+    val delivered: Boolean = false
+)
+
+sealed class CallState {
+    data object Idle : CallState()
+
+    data class Outgoing(
+        val callId: String,
+        val peerId: String,
+        val peerName: String,
+        val peerHost: String
+    ) : CallState()
+
+    data class Incoming(
+        val callId: String,
+        val peerId: String,
+        val peerName: String,
+        val peerHost: String,
+        val remoteUdpPort: Int
+    ) : CallState()
+
+    data class Connected(
+        val callId: String,
+        val peerId: String,
+        val peerName: String,
+        val peerHost: String,
+        val remoteUdpPort: Int,
+        val startedAtMillis: Long,
+        val isMuted: Boolean = false,
+        val isSpeakerOn: Boolean = false,
+        val localAudioLevel: Float = 0f,
+        val remoteAudioLevel: Float = 0f
+    ) : CallState()
+}
+
+sealed class P2pPacket {
+    abstract fun toJsonString(): String
+
+    data class Hello(
+        val nodeId: String,
+        val displayName: String,
+        val tcpPort: Int,
+        val udpPort: Int
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_HELLO)
+            put("nodeId", nodeId)
+            put("displayName", displayName)
+            put("tcpPort", tcpPort)
+            put("udpPort", udpPort)
+        }.toString()
+    }
+
+    data class TextMessage(
+        val messageId: String,
+        val senderId: String,
+        val senderName: String,
+        val text: String,
+        val timestamp: Long
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_TEXT)
+            put("messageId", messageId)
+            put("senderId", senderId)
+            put("senderName", senderName)
+            put("text", text)
+            put("timestamp", timestamp)
+        }.toString()
+    }
+
+    data class DeliveryAck(
+        val messageId: String
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_ACK)
+            put("messageId", messageId)
+        }.toString()
+    }
+
+    data class Typing(
+        val senderId: String,
+        val isTyping: Boolean
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_TYPING)
+            put("senderId", senderId)
+            put("isTyping", isTyping)
+        }.toString()
+    }
+
+    data class CallInvite(
+        val callId: String,
+        val callerId: String,
+        val callerName: String,
+        val udpPort: Int
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_CALL_INVITE)
+            put("callId", callId)
+            put("callerId", callerId)
+            put("callerName", callerName)
+            put("udpPort", udpPort)
+        }.toString()
+    }
+
+    data class CallAccept(
+        val callId: String,
+        val udpPort: Int
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_CALL_ACCEPT)
+            put("callId", callId)
+            put("udpPort", udpPort)
+        }.toString()
+    }
+
+    data class CallReject(
+        val callId: String
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_CALL_REJECT)
+            put("callId", callId)
+        }.toString()
+    }
+
+    data class CallEnd(
+        val callId: String
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_CALL_END)
+            put("callId", callId)
+        }.toString()
+    }
+
+    data class MeshGossip(
+        val senderId: String,
+        val entries: List<MeshGossipEntry>
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_MESH_GOSSIP)
+            put("senderId", senderId)
+            put("entries", JSONArray().apply {
+                entries.forEach { entry ->
+                    put(JSONObject().apply {
+                        put("id", entry.nodeId)
+                        put("name", entry.displayName)
+                        put("meshIp", entry.meshIp)
+                        put("hops", entry.hops)
+                    })
+                }
+            })
+        }.toString()
+    }
+
+    data class MeshRelay(
+        val targetPeerId: String,
+        val senderId: String,
+        val ttl: Int,
+        val innerPayload: String
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_MESH_RELAY)
+            put("targetPeerId", targetPeerId)
+            put("senderId", senderId)
+            put("ttl", ttl)
+            put("innerPayload", innerPayload)
+        }.toString()
+    }
+
+    companion object {
+        const val TYPE_HELLO = "HELLO"
+        const val TYPE_TEXT = "TEXT"
+        const val TYPE_ACK = "ACK"
+        const val TYPE_TYPING = "TYPING"
+        const val TYPE_CALL_INVITE = "CALL_INVITE"
+        const val TYPE_CALL_ACCEPT = "CALL_ACCEPT"
+        const val TYPE_CALL_REJECT = "CALL_REJECT"
+        const val TYPE_CALL_END = "CALL_END"
+        const val TYPE_MESH_GOSSIP = "MESH_GOSSIP"
+        const val TYPE_MESH_RELAY = "MESH_RELAY"
+
+        fun parse(raw: String): P2pPacket? {
+            return runCatching {
+                val json = JSONObject(raw)
+                when (json.optString("type")) {
+                    TYPE_HELLO -> Hello(
+                        nodeId = json.getString("nodeId"),
+                        displayName = json.getString("displayName"),
+                        tcpPort = json.getInt("tcpPort"),
+                        udpPort = json.optInt("udpPort", 0)
+                    )
+                    TYPE_TEXT -> TextMessage(
+                        messageId = json.getString("messageId"),
+                        senderId = json.getString("senderId"),
+                        senderName = json.optString("senderName", "Узел"),
+                        text = json.getString("text"),
+                        timestamp = json.optLong("timestamp", System.currentTimeMillis())
+                    )
+                    TYPE_ACK -> DeliveryAck(
+                        messageId = json.getString("messageId")
+                    )
+                    TYPE_TYPING -> Typing(
+                        senderId = json.getString("senderId"),
+                        isTyping = json.optBoolean("isTyping", false)
+                    )
+                    TYPE_CALL_INVITE -> CallInvite(
+                        callId = json.getString("callId"),
+                        callerId = json.getString("callerId"),
+                        callerName = json.optString("callerName", "Узел"),
+                        udpPort = json.getInt("udpPort")
+                    )
+                    TYPE_CALL_ACCEPT -> CallAccept(
+                        callId = json.getString("callId"),
+                        udpPort = json.getInt("udpPort")
+                    )
+                    TYPE_CALL_REJECT -> CallReject(
+                        callId = json.getString("callId")
+                    )
+                    TYPE_CALL_END -> CallEnd(
+                        callId = json.getString("callId")
+                    )
+                    TYPE_MESH_GOSSIP -> {
+                        val arr = json.optJSONArray("entries") ?: JSONArray()
+                        val list = buildList {
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.optJSONObject(i) ?: continue
+                                add(
+                                    MeshGossipEntry(
+                                        nodeId = obj.getString("id"),
+                                        displayName = obj.optString("name", "Узел"),
+                                        meshIp = obj.optString("meshIp", ""),
+                                        hops = obj.optInt("hops", 1)
+                                    )
+                                )
+                            }
+                        }
+                        MeshGossip(
+                            senderId = json.getString("senderId"),
+                            entries = list
+                        )
+                    }
+                    TYPE_MESH_RELAY -> MeshRelay(
+                        targetPeerId = json.getString("targetPeerId"),
+                        senderId = json.getString("senderId"),
+                        ttl = json.optInt("ttl", 3),
+                        innerPayload = json.getString("innerPayload")
+                    )
+                    else -> null
+                }
+            }.getOrNull()
+        }
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Эфир",
+  "description": "Децентрализованный P2P-мессенджер без серверов и баз данных для текстовых чатов и голосовых звонков",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

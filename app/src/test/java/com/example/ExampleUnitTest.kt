@@ -1,0 +1,105 @@
+package com.example
+
+import com.example.model.CallState
+import com.example.model.LocalNodeInfo
+import com.example.model.PeerConnectionState
+import com.example.model.PeerNode
+import com.example.p2p.DecodedCodeType
+import com.example.p2p.NetworkAddressHelper
+import com.example.p2p.NodeCodeCodec
+import com.example.vpn.MeshCrypto
+import com.example.vpn.StunClient
+import com.example.vpn.StunEndpoint
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.ByteBuffer
+
+class ExampleUnitTest {
+    @Test
+    fun inviteCodeEncodesAndDecodesLocalAndGlobalEndpoints() {
+        val localCode = NodeCodeCodec.encode("192.168.1.42", 50500)
+        assertEquals(11, localCode.length)
+        assertEquals("192.168.1.42" to 50500, NodeCodeCodec.decode(localCode))
+
+        val globalCode = NodeCodeCodec.encodeGlobal("203.0.113.77", 51500)
+        assertTrue(globalCode.startsWith("G-"))
+        val decodedGlobal = NodeCodeCodec.decodeEndpoint(globalCode)
+        assertNotNull(decodedGlobal)
+        assertEquals("203.0.113.77", decodedGlobal?.host)
+        assertEquals(51500, decodedGlobal?.port)
+        assertEquals(DecodedCodeType.GLOBAL_MESH_TUNNEL, decodedGlobal?.type)
+
+        assertNull(NodeCodeCodec.decode("INVALID"))
+    }
+
+    @Test
+    fun meshCryptoEncryptsDecryptsAndDerivesSubnetIp() {
+        val meshIp = MeshCrypto.deriveMeshIp("test-node-id-42")
+        assertTrue(meshIp.startsWith("10.77."))
+
+        val key = MeshCrypto.deriveKey("секретная-сеть")
+        val wrongKey = MeshCrypto.deriveKey("другой-ключ")
+        val payload = "Привет через Mesh-VPN".toByteArray(Charsets.UTF_8)
+
+        val encrypted = MeshCrypto.encrypt(payload, payload.size, key)
+        val decrypted = MeshCrypto.decrypt(encrypted, 0, encrypted.size, key)
+        assertNotNull(decrypted)
+        assertEquals("Привет через Mesh-VPN", String(decrypted!!, Charsets.UTF_8))
+
+        assertNull(MeshCrypto.decrypt(encrypted, 0, encrypted.size, wrongKey))
+    }
+
+    @Test
+    fun stunClientBuildsRequestAndParsesXorMappedResponse() {
+        val txId = ByteArray(12) { (it + 1).toByte() }
+        val req = StunClient.buildBindingRequest(txId)
+        assertEquals(20, req.size)
+
+        // Build synthetic RFC 5389 Binding Response with XOR-MAPPED-ADDRESS for 198.51.100.25:42123
+        val magic = 0x2112A442
+        val targetIp = (198 shl 24) or (51 shl 16) or (100 shl 8) or 25
+        val targetPort = 42123
+        val xorPort = targetPort xor (magic ushr 16)
+        val xorIp = targetIp xor magic
+
+        val resp = ByteBuffer.allocate(32).apply {
+            putShort(0x0101) // Binding Response
+            putShort(12)     // Attribute length
+            putInt(magic)
+            put(txId)
+            putShort(0x0020) // XOR-MAPPED-ADDRESS
+            putShort(8)
+            put(0)
+            put(0x01)        // IPv4
+            putShort(xorPort.toShort())
+            putInt(xorIp)
+        }.array()
+
+        val parsed = StunClient.parseBindingResponse(resp, resp.size, txId)
+        assertEquals(StunEndpoint("198.51.100.25", 42123), parsed)
+    }
+
+    @Test
+    fun localNodeInviteCodeAndNetworkHelpersWork() {
+        val node = LocalNodeInfo(
+            nodeId = "id-1",
+            displayName = "Узел",
+            localIp = "10.0.0.5",
+            tcpPort = 50501,
+            udpPort = 54321,
+            isServerRunning = true
+        )
+        assertEquals("10.0.0.5" to 50501, NodeCodeCodec.decode(node.inviteCode))
+        assertTrue(NetworkAddressHelper.getLocalIpv4Address().contains("."))
+        assertFalse(NetworkAddressHelper.getBroadcastAddresses().isEmpty())
+
+        val peer = PeerNode(id = "peer-1", displayName = "Алиса", host = "10.77.1.2", tcpPort = 50501)
+        assertEquals(PeerConnectionState.DISCOVERED, peer.connectionState)
+        val call = CallState.Connected("c1", "peer-1", "Алиса", "10.77.1.2", 44000, 1000L)
+        assertFalse(call.isMuted)
+    }
+}
