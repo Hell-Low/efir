@@ -24,11 +24,18 @@ data class GitHubReleaseInfo(
     val assetId: Long
 ) {
     val displayVersion: String
-        get() = when {
-            buildNumber != null -> "v1.2.$buildNumber (Сборка #$buildNumber)"
-            tagName.isNotBlank() && tagName != "latest-apk" -> tagName
-            releaseTitle.isNotBlank() -> releaseTitle
-            else -> "Новая сборка"
+        get() {
+            val semVer = GitHubUpdateChecker.extractSemVer(releaseTitle)
+                ?: GitHubUpdateChecker.extractSemVer(releaseNotes)
+                ?: GitHubUpdateChecker.extractSemVer(tagName)
+            return when {
+                semVer != null && buildNumber != null -> "v$semVer (Сборка #$buildNumber)"
+                semVer != null -> "v$semVer"
+                buildNumber != null -> "v1.3.$buildNumber (Сборка #$buildNumber)"
+                tagName.isNotBlank() && tagName != "latest-apk" -> tagName
+                releaseTitle.isNotBlank() -> releaseTitle
+                else -> "Новая сборка"
+            }
         }
 }
 
@@ -192,6 +199,8 @@ object GitHubUpdateChecker {
         )
     }
 
+    private val SEMVER_REGEX = Regex("""\bv?(\d+\.\d+\.\d+)\b""", RegexOption.IGNORE_CASE)
+
     fun isRemoteUpdateNewer(
         remote: GitHubReleaseInfo,
         currentBuildNumber: Int,
@@ -202,7 +211,10 @@ object GitHubUpdateChecker {
         if (remote.buildNumber != null && currentBuildNumber > 0) {
             return remote.buildNumber > currentBuildNumber
         }
-        if (isSemVerNewer(remote.tagName, currentVersionName)) {
+        val remoteSemVer = extractSemVer(remote.releaseTitle)
+            ?: extractSemVer(remote.releaseNotes)
+            ?: remote.tagName
+        if (isSemVerNewer(remoteSemVer, currentVersionName)) {
             return true
         }
         val referenceMs = maxOf(currentBuildTimeMs, installedTimeMs)
@@ -210,6 +222,10 @@ object GitHubUpdateChecker {
             return remote.updatedAtMs > referenceMs + 300_000L
         }
         return false
+    }
+
+    internal fun extractSemVer(text: String): String? {
+        return SEMVER_REGEX.find(text)?.groupValues?.getOrNull(1)
     }
 
     internal fun extractBuildNumber(text: String): Int? {

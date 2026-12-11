@@ -21,7 +21,7 @@ android {
     val githubBuildNum = (project.findProperty("etherBuildNumber") as? String)?.toIntOrNull() ?: 0
     val buildTimeMs = (project.findProperty("etherBuildTimeMs") as? String)?.toLongOrNull() ?: 0L
 
-    versionCode = if (githubBuildNum > 0) githubBuildNum + 3 else 4
+    versionCode = if (githubBuildNum > 0) 100 + githubBuildNum else 10
     versionName = if (githubBuildNum > 0) "1.3.$githubBuildNum" else "1.3.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

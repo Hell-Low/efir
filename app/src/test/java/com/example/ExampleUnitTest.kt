@@ -120,21 +120,22 @@ class ExampleUnitTest {
 
         val newerByBuild = GitHubReleaseInfo(
             tagName = "latest-apk",
-            releaseTitle = "Эфир P2P · Сборка #5",
-            releaseNotes = "Сборка #5",
+            releaseTitle = "Эфир P2P v1.3.5 (Сборка #5)",
+            releaseNotes = "Версия 1.3.5 · Сборка #5",
             apkDownloadUrl = "https://example.com/app-debug.apk",
             releaseHtmlUrl = "https://example.com",
             buildNumber = 5,
             updatedAtMs = 1_000_000L,
             assetId = 99L
         )
+        assertEquals("v1.3.5 (Сборка #5)", newerByBuild.displayVersion)
         assertTrue(
             GitHubUpdateChecker.isRemoteUpdateNewer(
                 remote = newerByBuild,
                 currentBuildNumber = 4,
                 currentBuildTimeMs = 1_000_000L,
                 installedTimeMs = 1_000_000L,
-                currentVersionName = "1.0"
+                currentVersionName = "1.3.0"
             )
         )
         assertFalse(
@@ -143,7 +144,7 @@ class ExampleUnitTest {
                 currentBuildNumber = 5,
                 currentBuildTimeMs = 1_000_000L,
                 installedTimeMs = 1_000_000L,
-                currentVersionName = "1.0"
+                currentVersionName = "1.3.0"
             )
         )
         assertEquals(6, com.example.model.MessageMediaType.entries.size)
