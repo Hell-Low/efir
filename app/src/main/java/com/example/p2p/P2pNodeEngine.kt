@@ -95,6 +95,7 @@ class P2pNodeEngine(context: Context) {
     private val typingClearJobs = ConcurrentHashMap<String, Job>()
     private val pendingIncomingMedia = ConcurrentHashMap<String, IncomingMediaBuffer>()
     private val failedConnectCooldown = ConcurrentHashMap<String, Long>()
+    private val e2eeManager = PeerE2eeManager()
 
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
@@ -285,7 +286,8 @@ class P2pNodeEngine(context: Context) {
             nodeId = nodeId,
             displayName = cleaned,
             tcpPort = _localNode.value.tcpPort,
-            udpPort = _localNode.value.udpPort
+            udpPort = _localNode.value.udpPort,
+            ecdhPubKey = e2eeManager.localPublicKeyB64
         )
         sessions.values.forEach { session ->
             scope.launch { session.send(hello) }
@@ -664,12 +666,14 @@ class P2pNodeEngine(context: Context) {
         val callId = UUID.randomUUID().toString()
         val myUdpPort = voiceCallEngine.ensureSocketOpen()
 
+        val callKey = e2eeManager.getSession(peerId)?.callKey
         _callState.value = CallState.Outgoing(
             callId = callId,
             peerId = peer.id,
             peerName = peer.displayName,
             peerHost = peer.host,
-            isVideoCall = isVideo
+            isVideoCall = isVideo,
+            isE2eeEncrypted = callKey != null
         )
 
         scope.launch {
@@ -680,7 +684,8 @@ class P2pNodeEngine(context: Context) {
                     callerId = nodeId,
                     callerName = _localNode.value.displayName,
                     udpPort = myUdpPort,
-                    isVideo = isVideo
+                    isVideo = isVideo,
+                    ecdhPubKey = e2eeManager.localPublicKeyB64
                 )
             )
             if (!sent) {
@@ -697,6 +702,7 @@ class P2pNodeEngine(context: Context) {
         EtherNotificationHelper.cancelCallNotification(appContext)
 
         val audioHost = resolveAudioTargetHost(incoming.peerId, incoming.peerHost)
+        val callKey = e2eeManager.getSession(incoming.peerId)?.callKey
         _callState.value = CallState.Connected(
             callId = incoming.callId,
             peerId = incoming.peerId,
@@ -706,12 +712,14 @@ class P2pNodeEngine(context: Context) {
             startedAtMillis = System.currentTimeMillis(),
             isVideoCall = incoming.isVideoCall,
             isCameraOn = incoming.isVideoCall,
-            isSpeakerOn = incoming.isVideoCall
+            isSpeakerOn = incoming.isVideoCall,
+            isE2eeEncrypted = callKey != null
         )
         voiceCallEngine.startAudioSession(
             remoteHost = audioHost,
             remoteUdpPort = incoming.remoteUdpPort,
-            speakerDefault = incoming.isVideoCall
+            speakerDefault = incoming.isVideoCall,
+            sessionCallKey = callKey
         )
 
         scope.launch {
@@ -720,7 +728,8 @@ class P2pNodeEngine(context: Context) {
                 P2pPacket.CallAccept(
                     callId = incoming.callId,
                     udpPort = myUdpPort,
-                    isVideo = incoming.isVideoCall
+                    isVideo = incoming.isVideoCall,
+                    ecdhPubKey = e2eeManager.localPublicKeyB64
                 )
             )
         }
@@ -798,9 +807,10 @@ class P2pNodeEngine(context: Context) {
     }
 
     private suspend fun sendPacketToPeer(peerId: String, packet: P2pPacket): Boolean {
+        val outboundPacket = wrapWithE2eeIfReady(peerId, packet)
         val directSession = sessions[peerId]?.takeIf { it.isActive() }
         if (directSession != null) {
-            directSession.send(packet)
+            directSession.send(outboundPacket)
             return true
         }
 
@@ -809,7 +819,7 @@ class P2pNodeEngine(context: Context) {
         if (isLargeMedia) {
             val openedTcp = ensureOrGetSession(peerId)
             if (openedTcp != null) {
-                openedTcp.send(packet)
+                openedTcp.send(outboundPacket)
                 return true
             }
         }
@@ -817,7 +827,7 @@ class P2pNodeEngine(context: Context) {
         // Try encrypted Mesh-VPN UDP tunnel (works across NAT / STUN hole punch + multi-hop UDP!)
         val wrappedForTunnel = JSONObject().apply {
             put("senderId", nodeId)
-            put("payload", packet.toJsonString())
+            put("payload", outboundPacket.toJsonString())
         }.toString()
         if (MeshTunnelEngine.sendAppFrame(peerId, wrappedForTunnel)) {
             return true
@@ -834,7 +844,7 @@ class P2pNodeEngine(context: Context) {
                         targetPeerId = peerId,
                         senderId = nodeId,
                         ttl = 4,
-                        innerPayload = packet.toJsonString()
+                        innerPayload = outboundPacket.toJsonString()
                     )
                 )
                 return true
@@ -845,11 +855,26 @@ class P2pNodeEngine(context: Context) {
         if (!isLargeMedia) {
             val opened = ensureOrGetSession(peerId)
             if (opened != null) {
-                opened.send(packet)
+                opened.send(outboundPacket)
                 return true
             }
         }
         return false
+    }
+
+    private fun wrapWithE2eeIfReady(peerId: String, packet: P2pPacket): P2pPacket {
+        val shouldEncrypt = packet !is P2pPacket.Hello &&
+            packet !is P2pPacket.KeyExchange &&
+            packet !is P2pPacket.MeshGossip &&
+            packet !is P2pPacket.MeshRelay &&
+            packet !is P2pPacket.EncryptedEnvelope
+        if (!shouldEncrypt) return packet
+
+        val cipherB64 = e2eeManager.encryptStringForPeer(peerId, packet.toJsonString()) ?: return packet
+        return P2pPacket.EncryptedEnvelope(
+            senderId = nodeId,
+            ciphertextB64 = cipherB64
+        )
     }
 
     private suspend fun ensureOrGetSession(peerId: String): PeerSession? {
@@ -890,7 +915,8 @@ class P2pNodeEngine(context: Context) {
                 nodeId = me.nodeId,
                 displayName = me.displayName,
                 tcpPort = me.tcpPort,
-                udpPort = me.udpPort
+                udpPort = me.udpPort,
+                ecdhPubKey = e2eeManager.localPublicKeyB64
             )
         )
 
@@ -917,6 +943,7 @@ class P2pNodeEngine(context: Context) {
                         if (previous != null && previous !== session) {
                             previous.close()
                         }
+                        val e2eeSession = registerPeerE2eeKey(packet.nodeId, packet.ecdhPubKey)
                         upsertPeer(
                             PeerNode(
                                 id = packet.nodeId,
@@ -928,10 +955,23 @@ class P2pNodeEngine(context: Context) {
                                 hops = 1,
                                 viaNodeId = null,
                                 connectionState = PeerConnectionState.CONNECTED,
-                                lastSeenAt = System.currentTimeMillis()
+                                lastSeenAt = System.currentTimeMillis(),
+                                isE2eeActive = e2eeSession != null,
+                                safetyFingerprint = e2eeSession?.safetyFingerprint.orEmpty()
                             )
                         )
                         broadcastMeshGossip()
+                    }
+
+                    is P2pPacket.KeyExchange -> {
+                        if (packet.nodeId.isNotBlank() && packet.nodeId != nodeId) {
+                            resolvedPeerId = resolvedPeerId ?: packet.nodeId
+                            val hadKey = e2eeManager.hasSessionKey(packet.nodeId)
+                            registerPeerE2eeKey(packet.nodeId, packet.ecdhPubKey)
+                            if (!hadKey) {
+                                session.send(P2pPacket.KeyExchange(nodeId, e2eeManager.localPublicKeyB64))
+                            }
+                        }
                     }
 
                     is P2pPacket.MeshGossip -> {
@@ -949,7 +989,7 @@ class P2pNodeEngine(context: Context) {
                             packet = packet,
                             senderPeerId = peerId,
                             remoteIp = session.remoteIp,
-                            reply = { resp -> session.send(resp) }
+                            reply = { resp -> scope.launch { sendPacketToPeer(peerId, resp) } }
                         )
                     }
                 }
@@ -1000,9 +1040,33 @@ class P2pNodeEngine(context: Context) {
         packet: P2pPacket,
         senderPeerId: String,
         remoteIp: String,
-        reply: (P2pPacket) -> Unit
+        reply: (P2pPacket) -> Unit,
+        allowEncryptedUnwrap: Boolean = true
     ) {
         when (packet) {
+            is P2pPacket.KeyExchange -> {
+                if (packet.nodeId.isNotBlank() && packet.nodeId != nodeId) {
+                    val hadKey = e2eeManager.hasSessionKey(senderPeerId)
+                    registerPeerE2eeKey(senderPeerId, packet.ecdhPubKey)
+                    if (!hadKey) {
+                        reply(P2pPacket.KeyExchange(nodeId, e2eeManager.localPublicKeyB64))
+                    }
+                }
+            }
+
+            is P2pPacket.EncryptedEnvelope -> {
+                if (!allowEncryptedUnwrap) return
+                val decryptedJson = e2eeManager.decryptStringFromPeer(senderPeerId, packet.ciphertextB64) ?: return
+                val inner = P2pPacket.parse(decryptedJson) ?: return
+                if (inner is P2pPacket.EncryptedEnvelope) return
+                processIncomingPacket(
+                    packet = inner,
+                    senderPeerId = senderPeerId,
+                    remoteIp = remoteIp,
+                    reply = reply,
+                    allowEncryptedUnwrap = false
+                )
+            }
             is P2pPacket.TextMessage -> {
                 val convId = if (packet.roomId.isNotBlank()) {
                     ensureGroupRoomExists(packet.roomId, listOf(senderPeerId, nodeId))
@@ -1125,16 +1189,21 @@ class P2pNodeEngine(context: Context) {
             }
 
             is P2pPacket.CallInvite -> {
+                if (packet.ecdhPubKey.isNotBlank()) {
+                    registerPeerE2eeKey(senderPeerId, packet.ecdhPubKey)
+                }
                 if (_callState.value !is CallState.Idle) {
                     reply(P2pPacket.CallReject(packet.callId))
                 } else {
+                    val hasE2ee = e2eeManager.hasSessionKey(senderPeerId)
                     _callState.value = CallState.Incoming(
                         callId = packet.callId,
                         peerId = senderPeerId,
                         peerName = packet.callerName,
                         peerHost = remoteIp,
                         remoteUdpPort = packet.udpPort,
-                        isVideoCall = packet.isVideo
+                        isVideoCall = packet.isVideo,
+                        isE2eeEncrypted = hasE2ee
                     )
                     voiceCallEngine.startRingtoneAlert()
                     EtherNotificationHelper.notifyIncomingCall(
@@ -1146,6 +1215,9 @@ class P2pNodeEngine(context: Context) {
             }
 
             is P2pPacket.CallAccept -> {
+                if (packet.ecdhPubKey.isNotBlank()) {
+                    registerPeerE2eeKey(senderPeerId, packet.ecdhPubKey)
+                }
                 val outgoing = _callState.value as? CallState.Outgoing
                 if (outgoing != null && outgoing.callId == packet.callId) {
                     val audioHost = resolveAudioTargetHost(
@@ -1153,6 +1225,7 @@ class P2pNodeEngine(context: Context) {
                         outgoing.peerHost.ifBlank { remoteIp }
                     )
                     val isVideo = outgoing.isVideoCall || packet.isVideo
+                    val callKey = e2eeManager.getSession(outgoing.peerId)?.callKey
                     _callState.value = CallState.Connected(
                         callId = outgoing.callId,
                         peerId = outgoing.peerId,
@@ -1162,12 +1235,14 @@ class P2pNodeEngine(context: Context) {
                         startedAtMillis = System.currentTimeMillis(),
                         isVideoCall = isVideo,
                         isCameraOn = isVideo,
-                        isSpeakerOn = isVideo
+                        isSpeakerOn = isVideo,
+                        isE2eeEncrypted = callKey != null
                     )
                     voiceCallEngine.startAudioSession(
                         remoteHost = audioHost,
                         remoteUdpPort = packet.udpPort,
-                        speakerDefault = isVideo
+                        speakerDefault = isVideo,
+                        sessionCallKey = callKey
                     )
                 }
             }
@@ -1281,6 +1356,14 @@ class P2pNodeEngine(context: Context) {
                 lastSeenAt = meshPeer.lastSeenAt
             )
         )
+        if (!e2eeManager.hasSessionKey(meshPeer.nodeId)) {
+            scope.launch {
+                sendPacketToPeer(
+                    meshPeer.nodeId,
+                    P2pPacket.KeyExchange(nodeId, e2eeManager.localPublicKeyB64)
+                )
+            }
+        }
     }
 
     private fun handleDiscoveredPeer(discovered: DiscoveredPeer) {
@@ -1311,7 +1394,25 @@ class P2pNodeEngine(context: Context) {
         )
     }
 
+    private fun registerPeerE2eeKey(peerId: String, remotePubKeyB64: String): PeerE2eeSession? {
+        val session = e2eeManager.registerPeerPublicKey(peerId, remotePubKeyB64) ?: return null
+        _peers.update { list ->
+            list.map {
+                if (it.id == peerId) {
+                    it.copy(
+                        isE2eeActive = true,
+                        safetyFingerprint = session.safetyFingerprint
+                    )
+                } else {
+                    it
+                }
+            }
+        }
+        return session
+    }
+
     private fun upsertPeer(peer: PeerNode) {
+        val existingE2ee = e2eeManager.getSession(peer.id)
         _peers.update { list ->
             val idx = list.indexOfFirst { it.id == peer.id }
             if (idx >= 0) {
@@ -1319,11 +1420,21 @@ class P2pNodeEngine(context: Context) {
                 list.toMutableList().apply {
                     this[idx] = peer.copy(
                         unreadCount = old.unreadCount,
-                        isTyping = old.isTyping
+                        isTyping = old.isTyping,
+                        isE2eeActive = peer.isE2eeActive || existingE2ee != null || old.isE2eeActive,
+                        safetyFingerprint = peer.safetyFingerprint.ifBlank {
+                            existingE2ee?.safetyFingerprint ?: old.safetyFingerprint
+                        }
                     )
                 }
             } else {
-                list + peer
+                val initialE2ee = peer.copy(
+                    isE2eeActive = peer.isE2eeActive || existingE2ee != null,
+                    safetyFingerprint = peer.safetyFingerprint.ifBlank {
+                        existingE2ee?.safetyFingerprint.orEmpty()
+                    }
+                )
+                list + initialE2ee
             }
         }
         if (!peer.id.startsWith("direct-")) {

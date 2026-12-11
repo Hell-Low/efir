@@ -60,7 +60,9 @@ data class PeerNode(
     val connectionState: PeerConnectionState = PeerConnectionState.DISCOVERED,
     val lastSeenAt: Long = System.currentTimeMillis(),
     val isTyping: Boolean = false,
-    val unreadCount: Int = 0
+    val unreadCount: Int = 0,
+    val isE2eeActive: Boolean = false,
+    val safetyFingerprint: String = ""
 )
 
 data class GroupRoom(
@@ -108,7 +110,8 @@ sealed class CallState {
         val peerId: String,
         val peerName: String,
         val peerHost: String,
-        val isVideoCall: Boolean = false
+        val isVideoCall: Boolean = false,
+        val isE2eeEncrypted: Boolean = false
     ) : CallState()
 
     data class Incoming(
@@ -117,7 +120,8 @@ sealed class CallState {
         val peerName: String,
         val peerHost: String,
         val remoteUdpPort: Int,
-        val isVideoCall: Boolean = false
+        val isVideoCall: Boolean = false,
+        val isE2eeEncrypted: Boolean = false
     ) : CallState()
 
     data class Connected(
@@ -132,7 +136,8 @@ sealed class CallState {
         val isMuted: Boolean = false,
         val isSpeakerOn: Boolean = false,
         val localAudioLevel: Float = 0f,
-        val remoteAudioLevel: Float = 0f
+        val remoteAudioLevel: Float = 0f,
+        val isE2eeEncrypted: Boolean = false
     ) : CallState()
 }
 
@@ -143,7 +148,8 @@ sealed class P2pPacket {
         val nodeId: String,
         val displayName: String,
         val tcpPort: Int,
-        val udpPort: Int
+        val udpPort: Int,
+        val ecdhPubKey: String = ""
     ) : P2pPacket() {
         override fun toJsonString(): String = JSONObject().apply {
             put("type", TYPE_HELLO)
@@ -151,6 +157,29 @@ sealed class P2pPacket {
             put("displayName", displayName)
             put("tcpPort", tcpPort)
             put("udpPort", udpPort)
+            if (ecdhPubKey.isNotBlank()) put("ecdhPubKey", ecdhPubKey)
+        }.toString()
+    }
+
+    data class KeyExchange(
+        val nodeId: String,
+        val ecdhPubKey: String
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_KEY_EXCHANGE)
+            put("nodeId", nodeId)
+            put("ecdhPubKey", ecdhPubKey)
+        }.toString()
+    }
+
+    data class EncryptedEnvelope(
+        val senderId: String,
+        val ciphertextB64: String
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_ENC)
+            put("senderId", senderId)
+            put("ciphertext", ciphertextB64)
         }.toString()
     }
 
@@ -263,7 +292,8 @@ sealed class P2pPacket {
         val callerId: String,
         val callerName: String,
         val udpPort: Int,
-        val isVideo: Boolean = false
+        val isVideo: Boolean = false,
+        val ecdhPubKey: String = ""
     ) : P2pPacket() {
         override fun toJsonString(): String = JSONObject().apply {
             put("type", TYPE_CALL_INVITE)
@@ -272,19 +302,22 @@ sealed class P2pPacket {
             put("callerName", callerName)
             put("udpPort", udpPort)
             put("isVideo", isVideo)
+            if (ecdhPubKey.isNotBlank()) put("ecdhPubKey", ecdhPubKey)
         }.toString()
     }
 
     data class CallAccept(
         val callId: String,
         val udpPort: Int,
-        val isVideo: Boolean = false
+        val isVideo: Boolean = false,
+        val ecdhPubKey: String = ""
     ) : P2pPacket() {
         override fun toJsonString(): String = JSONObject().apply {
             put("type", TYPE_CALL_ACCEPT)
             put("callId", callId)
             put("udpPort", udpPort)
             put("isVideo", isVideo)
+            if (ecdhPubKey.isNotBlank()) put("ecdhPubKey", ecdhPubKey)
         }.toString()
     }
 
@@ -343,6 +376,8 @@ sealed class P2pPacket {
 
     companion object {
         const val TYPE_HELLO = "HELLO"
+        const val TYPE_KEY_EXCHANGE = "KEY_EXCHANGE"
+        const val TYPE_ENC = "ENC"
         const val TYPE_TEXT = "TEXT"
         const val TYPE_MEDIA_INIT = "MEDIA_INIT"
         const val TYPE_MEDIA_CHUNK = "MEDIA_CHUNK"
@@ -364,7 +399,16 @@ sealed class P2pPacket {
                         nodeId = json.getString("nodeId"),
                         displayName = json.getString("displayName"),
                         tcpPort = json.getInt("tcpPort"),
-                        udpPort = json.optInt("udpPort", 0)
+                        udpPort = json.optInt("udpPort", 0),
+                        ecdhPubKey = json.optString("ecdhPubKey", "")
+                    )
+                    TYPE_KEY_EXCHANGE -> KeyExchange(
+                        nodeId = json.getString("nodeId"),
+                        ecdhPubKey = json.getString("ecdhPubKey")
+                    )
+                    TYPE_ENC -> EncryptedEnvelope(
+                        senderId = json.getString("senderId"),
+                        ciphertextB64 = json.getString("ciphertext")
                     )
                     TYPE_TEXT -> TextMessage(
                         messageId = json.getString("messageId"),
@@ -428,12 +472,14 @@ sealed class P2pPacket {
                         callerId = json.getString("callerId"),
                         callerName = json.optString("callerName", "Узел"),
                         udpPort = json.getInt("udpPort"),
-                        isVideo = json.optBoolean("isVideo", false)
+                        isVideo = json.optBoolean("isVideo", false),
+                        ecdhPubKey = json.optString("ecdhPubKey", "")
                     )
                     TYPE_CALL_ACCEPT -> CallAccept(
                         callId = json.getString("callId"),
                         udpPort = json.getInt("udpPort"),
-                        isVideo = json.optBoolean("isVideo", false)
+                        isVideo = json.optBoolean("isVideo", false),
+                        ecdhPubKey = json.optString("ecdhPubKey", "")
                     )
                     TYPE_CALL_REJECT -> CallReject(
                         callId = json.getString("callId")

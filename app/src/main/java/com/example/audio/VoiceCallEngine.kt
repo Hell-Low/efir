@@ -32,10 +32,12 @@ import android.graphics.BitmapFactory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import com.example.p2p.PeerE2eeCrypto
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
+import javax.crypto.SecretKey
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -81,6 +83,9 @@ class VoiceCallEngine(
 
     @Volatile
     private var videoFrameSeq = 0
+
+    @Volatile
+    private var activeCallKey: SecretKey? = null
 
     fun ensureSocketOpen(): Int {
         val existing = udpSocket
@@ -137,13 +142,19 @@ class VoiceCallEngine(
     }
 
     @SuppressLint("MissingPermission")
-    fun startAudioSession(remoteHost: String, remoteUdpPort: Int, speakerDefault: Boolean = false) {
+    fun startAudioSession(
+        remoteHost: String,
+        remoteUdpPort: Int,
+        speakerDefault: Boolean = false,
+        sessionCallKey: SecretKey? = null
+    ) {
         stopAudioSession()
         if (remoteUdpPort <= 0) return
 
         ensureSocketOpen()
         activeRemoteAddress = runCatching { InetAddress.getByName(remoteHost) }.getOrNull()
         activeRemoteUdpPort = remoteUdpPort
+        activeCallKey = sessionCallKey
         isCallActive = true
         isMuted = false
         localLevel = 0f
@@ -177,16 +188,34 @@ class VoiceCallEngine(
         val socket = udpSocket ?: return
         if (port <= 0 || jpegBytes.isEmpty() || jpegBytes.size > 48_000) return
 
-        val packetBuf = ByteArray(HEADER_SIZE + jpegBytes.size)
-        packetBuf[0] = V_MAGIC_0
-        packetBuf[1] = V_MAGIC_1
-        packetBuf[2] = V_MAGIC_2
-        packetBuf[3] = V_MAGIC_3
-        ByteBuffer.wrap(packetBuf, 4, 4).putInt(videoFrameSeq++)
-        System.arraycopy(jpegBytes, 0, packetBuf, HEADER_SIZE, jpegBytes.size)
+        val key = activeCallKey
+        val seq = videoFrameSeq++
+        if (key != null) {
+            val plain = ByteArray(4 + jpegBytes.size)
+            ByteBuffer.wrap(plain, 0, 4).putInt(seq)
+            System.arraycopy(jpegBytes, 0, plain, 4, jpegBytes.size)
+            val encrypted = PeerE2eeCrypto.encryptBytes(plain, plain.size, key)
+            val out = ByteArray(4 + encrypted.size)
+            out[0] = EV_MAGIC_0
+            out[1] = EV_MAGIC_1
+            out[2] = EV_MAGIC_2
+            out[3] = EV_MAGIC_3
+            System.arraycopy(encrypted, 0, out, 4, encrypted.size)
+            runCatching {
+                socket.send(DatagramPacket(out, out.size, addr, port))
+            }
+        } else {
+            val packetBuf = ByteArray(HEADER_SIZE + jpegBytes.size)
+            packetBuf[0] = V_MAGIC_0
+            packetBuf[1] = V_MAGIC_1
+            packetBuf[2] = V_MAGIC_2
+            packetBuf[3] = V_MAGIC_3
+            ByteBuffer.wrap(packetBuf, 4, 4).putInt(seq)
+            System.arraycopy(jpegBytes, 0, packetBuf, HEADER_SIZE, jpegBytes.size)
 
-        runCatching {
-            socket.send(DatagramPacket(packetBuf, packetBuf.size, addr, port))
+            runCatching {
+                socket.send(DatagramPacket(packetBuf, packetBuf.size, addr, port))
+            }
         }
     }
 
@@ -268,6 +297,7 @@ class VoiceCallEngine(
         val remoteAddress = runCatching { InetAddress.getByName(remoteHost) }.getOrNull() ?: return
         val pcmBuffer = ByteArray(FRAME_BYTES)
         val packetBuffer = ByteArray(HEADER_SIZE + FRAME_BYTES)
+        val plainAudioPayload = ByteArray(4 + FRAME_BYTES)
         var seq = 0
         var lastKeepaliveAt = 0L
 
@@ -281,14 +311,15 @@ class VoiceCallEngine(
                     val now = System.currentTimeMillis()
                     if (now - lastKeepaliveAt > 250L) {
                         lastKeepaliveAt = now
-                        val keepalive = buildPacket(
-                            dst = packetBuffer,
+                        sendAudioUdpPacket(
+                            socket = udpSocket,
+                            addr = remoteAddress,
+                            port = remoteUdpPort,
                             seq = seq++,
-                            pcm = ByteArray(0),
-                            length = 0
-                        )
-                        udpSocket?.send(
-                            DatagramPacket(packetBuffer, keepalive, remoteAddress, remoteUdpPort)
+                            pcm = pcmBuffer,
+                            length = 0,
+                            plainScratch = plainAudioPayload,
+                            legacyBuf = packetBuffer
                         )
                     }
                     localLevel = 0f
@@ -300,14 +331,15 @@ class VoiceCallEngine(
                 localLevel = localLevel * 0.5f + amplitude * 0.5f
                 onLevelsUpdated(localLevel, remoteLevel)
 
-                val packetLen = buildPacket(
-                    dst = packetBuffer,
+                sendAudioUdpPacket(
+                    socket = udpSocket,
+                    addr = remoteAddress,
+                    port = remoteUdpPort,
                     seq = seq++,
                     pcm = pcmBuffer,
-                    length = read
-                )
-                udpSocket?.send(
-                    DatagramPacket(packetBuffer, packetLen, remoteAddress, remoteUdpPort)
+                    length = read,
+                    plainScratch = plainAudioPayload,
+                    legacyBuf = packetBuffer
                 )
             }
         } catch (t: Throwable) {
@@ -318,6 +350,42 @@ class VoiceCallEngine(
             if (audioRecord === record) {
                 audioRecord = null
             }
+        }
+    }
+
+    private fun sendAudioUdpPacket(
+        socket: DatagramSocket?,
+        addr: InetAddress,
+        port: Int,
+        seq: Int,
+        pcm: ByteArray,
+        length: Int,
+        plainScratch: ByteArray,
+        legacyBuf: ByteArray
+    ) {
+        if (socket == null) return
+        val key = activeCallKey
+        if (key != null) {
+            ByteBuffer.wrap(plainScratch, 0, 4).putInt(seq)
+            if (length > 0) {
+                System.arraycopy(pcm, 0, plainScratch, 4, length)
+            }
+            val encrypted = PeerE2eeCrypto.encryptBytes(plainScratch, 4 + length, key)
+            val out = ByteArray(4 + encrypted.size)
+            out[0] = EA_MAGIC_0
+            out[1] = EA_MAGIC_1
+            out[2] = EA_MAGIC_2
+            out[3] = EA_MAGIC_3
+            System.arraycopy(encrypted, 0, out, 4, encrypted.size)
+            socket.send(DatagramPacket(out, out.size, addr, port))
+        } else {
+            val packetLen = buildPacket(
+                dst = legacyBuf,
+                seq = seq,
+                pcm = pcm,
+                length = length
+            )
+            socket.send(DatagramPacket(legacyBuf, packetLen, addr, port))
         }
     }
 
@@ -365,6 +433,39 @@ class VoiceCallEngine(
                 if (!isCallActive) break
                 if (packet.length < HEADER_SIZE) continue
 
+                val key = activeCallKey
+                if (hasEncVideoMagic(recvBuf)) {
+                    if (key == null) continue
+                    val plain = PeerE2eeCrypto.decryptBytes(recvBuf, 4, packet.length - 4, key) ?: continue
+                    if (plain.size > 68) {
+                        val bmp = BitmapFactory.decodeByteArray(plain, 4, plain.size - 4)
+                        if (bmp != null) {
+                            _remoteVideoFrame.value = bmp
+                        }
+                    }
+                    continue
+                }
+
+                if (hasEncAudioMagic(recvBuf)) {
+                    if (key == null) continue
+                    val plain = PeerE2eeCrypto.decryptBytes(recvBuf, 4, packet.length - 4, key) ?: continue
+                    if (plain.size < 4) continue
+                    val pcmLen = plain.size - 4
+                    if (pcmLen <= 0) {
+                        remoteLevel *= 0.6f
+                        onLevelsUpdated(localLevel, remoteLevel)
+                        continue
+                    }
+                    val amplitude = computeNormalizedAmplitude(plain, pcmLen, offset = 4)
+                    remoteLevel = remoteLevel * 0.5f + amplitude * 0.5f
+                    onLevelsUpdated(localLevel, remoteLevel)
+                    track.write(plain, 4, pcmLen)
+                    continue
+                }
+
+                // Reject unencrypted fallback packets when an E2EE session key is active
+                if (key != null) continue
+
                 if (hasVideoMagic(recvBuf)) {
                     val jpegLen = packet.length - HEADER_SIZE
                     if (jpegLen > 64) {
@@ -406,6 +507,7 @@ class VoiceCallEngine(
 
     fun stopAudioSession() {
         isCallActive = false
+        activeCallKey = null
         activeRemoteAddress = null
         activeRemoteUdpPort = 0
         _remoteVideoFrame.value = null
@@ -472,6 +574,12 @@ class VoiceCallEngine(
     private fun hasVideoMagic(buf: ByteArray): Boolean =
         buf[0] == V_MAGIC_0 && buf[1] == V_MAGIC_1 && buf[2] == V_MAGIC_2 && buf[3] == V_MAGIC_3
 
+    private fun hasEncAudioMagic(buf: ByteArray): Boolean =
+        buf[0] == EA_MAGIC_0 && buf[1] == EA_MAGIC_1 && buf[2] == EA_MAGIC_2 && buf[3] == EA_MAGIC_3
+
+    private fun hasEncVideoMagic(buf: ByteArray): Boolean =
+        buf[0] == EV_MAGIC_0 && buf[1] == EV_MAGIC_1 && buf[2] == EV_MAGIC_2 && buf[3] == EV_MAGIC_3
+
     private fun computeNormalizedAmplitude(buf: ByteArray, length: Int, offset: Int = 0): Float {
         if (length < 2) return 0f
         var sumAbs = 0L
@@ -502,5 +610,13 @@ class VoiceCallEngine(
         private const val V_MAGIC_1 = 'P'.code.toByte()
         private const val V_MAGIC_2 = '2'.code.toByte()
         private const val V_MAGIC_3 = 'P'.code.toByte()
+        private const val EA_MAGIC_0 = 'E'.code.toByte()
+        private const val EA_MAGIC_1 = 'C'.code.toByte()
+        private const val EA_MAGIC_2 = '2'.code.toByte()
+        private const val EA_MAGIC_3 = 'P'.code.toByte()
+        private const val EV_MAGIC_0 = 'V'.code.toByte()
+        private const val EV_MAGIC_1 = 'C'.code.toByte()
+        private const val EV_MAGIC_2 = '2'.code.toByte()
+        private const val EV_MAGIC_3 = 'P'.code.toByte()
     }
 }

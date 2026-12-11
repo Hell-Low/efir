@@ -41,6 +41,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PhoneInTalk
@@ -109,6 +110,7 @@ fun CallOverlay(
     val remoteLevel: Float
     val isVideoCall: Boolean
     val isCameraOn: Boolean
+    val isE2eeEncrypted: Boolean
 
     when (callState) {
         is CallState.Incoming -> {
@@ -117,6 +119,7 @@ fun CallOverlay(
             remoteLevel = 0.2f
             isVideoCall = callState.isVideoCall
             isCameraOn = false
+            isE2eeEncrypted = callState.isE2eeEncrypted
         }
         is CallState.Outgoing -> {
             peerName = callState.peerName
@@ -124,6 +127,7 @@ fun CallOverlay(
             remoteLevel = 0f
             isVideoCall = callState.isVideoCall
             isCameraOn = false
+            isE2eeEncrypted = callState.isE2eeEncrypted
         }
         is CallState.Connected -> {
             peerName = callState.peerName
@@ -131,6 +135,7 @@ fun CallOverlay(
             remoteLevel = callState.remoteAudioLevel
             isVideoCall = callState.isVideoCall
             isCameraOn = callState.isCameraOn
+            isE2eeEncrypted = callState.isE2eeEncrypted
         }
         CallState.Idle -> return
     }
@@ -308,11 +313,50 @@ fun CallOverlay(
                     )
                     if (!showVideoSurface) {
                         Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = stringResource(R.string.status_direct_p2p),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            if (isE2eeEncrypted) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = stringResource(R.string.e2ee_badge_label),
+                                    tint = primaryColor,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                            Text(
+                                text = stringResource(
+                                    if (isE2eeEncrypted) R.string.e2ee_badge_label else R.string.status_direct_p2p
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isE2eeEncrypted) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else if (isE2eeEncrypted) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color.Black.copy(alpha = 0.5f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = stringResource(R.string.e2ee_badge_label),
+                                    tint = primaryColor,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.e2ee_badge_label),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White
+                                )
+                            }
+                        }
                     }
 
                     if (callState is CallState.Connected) {

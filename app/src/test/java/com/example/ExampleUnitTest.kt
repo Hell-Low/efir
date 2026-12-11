@@ -196,4 +196,87 @@ class ExampleUnitTest {
         assertNotNull(ipBytes)
         assertEquals("10.77.15.42", MeshCrypto.bytesToIpString(ipBytes!!))
     }
+
+    @Test
+    fun peerE2eeBase64RoundtripHandlesEdgeCases() {
+        val emptyEncoded = com.example.p2p.PeerE2eeCrypto.encodeBase64(ByteArray(0))
+        assertEquals("", emptyEncoded)
+        assertTrue(com.example.p2p.PeerE2eeCrypto.decodeBase64("")?.isEmpty() == true)
+
+        for (len in listOf(1, 2, 3, 17, 64, 255)) {
+            val raw = ByteArray(len) { ((it * 37) xor 0x5A).toByte() }
+            val b64 = com.example.p2p.PeerE2eeCrypto.encodeBase64(raw)
+            val decoded = com.example.p2p.PeerE2eeCrypto.decodeBase64(b64)
+            assertNotNull(decoded)
+            assertTrue("Mismatch for length $len", raw.contentEquals(decoded))
+        }
+
+        assertNull(com.example.p2p.PeerE2eeCrypto.decodeBase64("not_valid_len"))
+        assertNull(com.example.p2p.PeerE2eeCrypto.decodeBase64("@@@@"))
+    }
+
+    @Test
+    fun peerE2eeKeyExchangeEncryptsMessagesAndDetectsTampering() {
+        val alice = com.example.p2p.PeerE2eeManager()
+        val bob = com.example.p2p.PeerE2eeManager()
+        val eve = com.example.p2p.PeerE2eeManager()
+
+        val aliceSession = alice.registerPeerPublicKey("bob-id", bob.localPublicKeyB64)
+        val bobSession = bob.registerPeerPublicKey("alice-id", alice.localPublicKeyB64)
+
+        assertNotNull(aliceSession)
+        assertNotNull(bobSession)
+        assertEquals(aliceSession!!.safetyFingerprint, bobSession!!.safetyFingerprint)
+        assertTrue(Regex("^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$").matches(aliceSession.safetyFingerprint))
+        assertTrue(aliceSession.messageKey.encoded.contentEquals(bobSession.messageKey.encoded))
+        assertTrue(aliceSession.callKey.encoded.contentEquals(bobSession.callKey.encoded))
+        assertFalse(aliceSession.messageKey.encoded.contentEquals(aliceSession.callKey.encoded))
+
+        val secretMessage = "Секретное P2P сообщение 🔐 12345"
+        val encrypted = alice.encryptStringForPeer("bob-id", secretMessage)
+        assertNotNull(encrypted)
+        assertEquals(secretMessage, bob.decryptStringFromPeer("alice-id", encrypted!!))
+
+        // Tampered ciphertext must fail authentication tag check
+        val decodedCipher = com.example.p2p.PeerE2eeCrypto.decodeBase64(encrypted)!!
+        decodedCipher[decodedCipher.lastIndex] = (decodedCipher[decodedCipher.lastIndex].toInt() xor 0x01).toByte()
+        val tamperedB64 = com.example.p2p.PeerE2eeCrypto.encodeBase64(decodedCipher)
+        assertNull(bob.decryptStringFromPeer("alice-id", tamperedB64))
+
+        // Third party (Eve) cannot decrypt
+        eve.registerPeerPublicKey("alice-id", alice.localPublicKeyB64)
+        assertNull(eve.decryptStringFromPeer("alice-id", encrypted))
+    }
+
+    @Test
+    fun peerE2eeCallKeyEncryptsAndDecryptsBinaryAudioVideoFrames() {
+        val alice = com.example.p2p.PeerE2eeManager()
+        val bob = com.example.p2p.PeerE2eeManager()
+        val aliceSession = alice.registerPeerPublicKey("bob-id", bob.localPublicKeyB64)!!
+        val bobSession = bob.registerPeerPublicKey("alice-id", alice.localPublicKeyB64)!!
+
+        val audioFrame = ByteArray(640) { (it * 13).toByte() }
+        val encryptedFrame = com.example.p2p.PeerE2eeCrypto.encryptBytes(
+            audioFrame,
+            audioFrame.size,
+            aliceSession.callKey
+        )
+        val decryptedFrame = com.example.p2p.PeerE2eeCrypto.decryptBytes(
+            encryptedFrame,
+            0,
+            encryptedFrame.size,
+            bobSession.callKey
+        )
+        assertNotNull(decryptedFrame)
+        assertTrue(audioFrame.contentEquals(decryptedFrame))
+        assertNull(
+            com.example.p2p.PeerE2eeCrypto.decryptBytes(
+                encryptedFrame,
+                0,
+                encryptedFrame.size,
+                bobSession.messageKey
+            )
+        )
+    }
 }
+

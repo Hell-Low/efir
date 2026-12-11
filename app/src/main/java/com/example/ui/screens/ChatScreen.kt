@@ -52,11 +52,14 @@ import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -72,6 +75,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -96,6 +100,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -138,6 +143,7 @@ fun ChatScreen(
     val isGroupChat = group != null
     var draft by remember { mutableStateOf("") }
     var previewMediaMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var showSafetyDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val voiceRecorder = remember(context) { VoiceNoteRecorder(context) }
@@ -252,7 +258,19 @@ fun ChatScreen(
                     }
                 },
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    val canInspectE2ee = !isGroupChat && peer?.isE2eeActive == true && peer.safetyFingerprint.isNotBlank()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = if (canInspectE2ee) {
+                            Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { showSafetyDialog = true }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                .testTag("chat_e2ee_header")
+                        } else {
+                            Modifier
+                        }
+                    ) {
                         val headerTitle = group?.name ?: peer?.displayName ?: "Узел"
                         val initials = headerTitle.take(2).uppercase()
                         Box(
@@ -291,6 +309,8 @@ fun ChatScreen(
                             val subtitle = when {
                                 group != null -> stringResource(R.string.group_members_count, group.memberIds.size)
                                 peer?.isTyping == true -> stringResource(R.string.typing_indicator)
+                                peer?.isE2eeActive == true && peer.connectionState == PeerConnectionState.CONNECTED ->
+                                    stringResource(R.string.e2ee_active_status)
                                 peer?.connectionState == PeerConnectionState.CONNECTED ->
                                     stringResource(R.string.status_connected)
                                 peer?.connectionState == PeerConnectionState.CONNECTING ->
@@ -298,17 +318,30 @@ fun ChatScreen(
                                 peer != null -> stringResource(R.string.status_direct_p2p)
                                 else -> stringResource(R.string.peer_disconnected)
                             }
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (peer?.isTyping == true || peer?.connectionState == PeerConnectionState.CONNECTED) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (!isGroupChat && peer?.isE2eeActive == true) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = stringResource(R.string.e2ee_badge_label),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (peer?.isTyping == true || peer?.connectionState == PeerConnectionState.CONNECTED) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 },
@@ -580,6 +613,63 @@ fun ChatScreen(
         MediaViewerDialog(
             message = mediaToPreview,
             onDismiss = { previewMediaMessage = null }
+        )
+    }
+
+    if (showSafetyDialog && peer != null && peer.safetyFingerprint.isNotBlank()) {
+        AlertDialog(
+            onDismissRequest = { showSafetyDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.VerifiedUser,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = { Text(stringResource(R.string.e2ee_safety_title)) },
+            text = {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.e2ee_safety_desc),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.e2ee_safety_code_label),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
+                            )
+                            Text(
+                                text = peer.safetyFingerprint,
+                                style = MaterialTheme.typography.titleLarge.copy(
+                                    fontFamily = com.example.ui.theme.JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = MaterialTheme.colorScheme.primary,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSafetyDialog = false }) {
+                    Text(stringResource(R.string.changelog_close))
+                }
+            }
         )
     }
 }

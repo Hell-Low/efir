@@ -126,4 +126,9 @@
     <string name="camera_on_label">Камера вкл.</string>
     <string name="camera_off_label">Камера выкл.</string>
     <string name="waiting_remote_video">Ожидание видеопотока собеседника…</string>
+    <string name="e2ee_badge_label">E2EE · AES-256</string>
+    <string name="e2ee_active_status">E2EE · Подключён</string>
+    <string name="e2ee_safety_title">Сквозное шифрование (E2EE)</string>
+    <string name="e2ee_safety_desc">Весь обмен в этом диалоге (текст, фото, файлы и звонки) шифруется уникальными ключами ECDH P-256 + AES-256-GCM. Чтобы убедиться в отсутствии перехвата, сверьте код безопасности с собеседником:</string>
+    <string name="e2ee_safety_code_label">Код безопасности</string>
 </resources>
