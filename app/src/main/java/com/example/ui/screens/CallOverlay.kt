@@ -470,20 +470,26 @@ fun CallOverlay(
     }
 }
 
+private class CameraSessionHolder {
+    var provider: ProcessCameraProvider? = null
+    @Volatile
+    var disposed: Boolean = false
+}
+
 @Composable
 private fun LocalCameraPipPreview(
     onSendVideoFrame: (ByteArray) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
+    val sessionHolder = remember { CameraSessionHolder() }
 
     DisposableEffect(Unit) {
         onDispose {
-            runCatching {
-                ProcessCameraProvider.getInstance(context).get().unbindAll()
-            }
+            sessionHolder.disposed = true
+            runCatching { sessionHolder.provider?.unbindAll() }
+            sessionHolder.provider = null
             executor.shutdown()
         }
     }
@@ -493,8 +499,11 @@ private fun LocalCameraPipPreview(
             val previewView = PreviewView(ctx)
             val providerFuture = ProcessCameraProvider.getInstance(ctx)
             providerFuture.addListener({
+                if (sessionHolder.disposed) return@addListener
                 runCatching {
                     val provider = providerFuture.get()
+                    if (sessionHolder.disposed) return@runCatching
+                    sessionHolder.provider = provider
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
@@ -507,6 +516,7 @@ private fun LocalCameraPipPreview(
                     var lastSentAt = 0L
                     analysis.setAnalyzer(executor) { imageProxy ->
                         try {
+                            if (sessionHolder.disposed) return@setAnalyzer
                             val now = SystemClock.elapsedRealtime()
                             if (now - lastSentAt < 95L) return@setAnalyzer
                             lastSentAt = now

@@ -78,9 +78,6 @@ import com.example.model.MessageMediaType
 import com.example.model.PeerConnectionState
 import com.example.model.PeerNode
 import com.example.update.GitHubUpdateState
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 private data class ChatThreadItem(
     val conversationId: String,
@@ -285,7 +282,6 @@ private fun ChatThreadCard(
     onOpenChat: () -> Unit,
     onStartCall: () -> Unit
 ) {
-    val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val isConnected = thread.connectionState == PeerConnectionState.CONNECTED
     val statusColor = when {
         thread.isGroup -> MaterialTheme.colorScheme.secondary
@@ -357,7 +353,7 @@ private fun ChatThreadCard(
                     if (thread.lastMessage != null) {
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = timeFormatter.format(Date(thread.lastMessage.timestamp)),
+                            text = formatTimeHHmm(thread.lastMessage.timestamp),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

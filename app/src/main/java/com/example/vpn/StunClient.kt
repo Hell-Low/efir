@@ -20,11 +20,21 @@ object StunClient {
     private const val ATTR_XOR_MAPPED_ADDRESS = 0x0020
     private val random = SecureRandom()
 
-    private val stunServers = listOf(
+    val STUN_SERVERS = listOf(
         "stun.l.google.com" to 19302,
         "stun1.l.google.com" to 19302,
         "stun.cloudflare.com" to 3478
     )
+
+    fun isBindingResponse(data: ByteArray, length: Int): Boolean {
+        if (length < 20) return false
+        return data[0] == 0x01.toByte() &&
+            data[1] == 0x01.toByte() &&
+            data[4] == 0x21.toByte() &&
+            data[5] == 0x12.toByte() &&
+            data[6] == 0xA4.toByte() &&
+            data[7] == 0x42.toByte()
+    }
 
     fun buildBindingRequest(transactionId: ByteArray): ByteArray {
         require(transactionId.size == 12)
@@ -99,7 +109,7 @@ object StunClient {
 
         return try {
             socket.soTimeout = 1800
-            for ((host, port) in stunServers) {
+            for ((host, port) in STUN_SERVERS) {
                 val result = runCatching {
                     val addr = InetAddress.getByName(host)
                     socket.send(DatagramPacket(req, req.size, addr, port))

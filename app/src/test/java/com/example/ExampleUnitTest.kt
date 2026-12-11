@@ -165,4 +165,35 @@ class ExampleUnitTest {
         assertTrue(com.example.update.ChangelogData.releases.isNotEmpty())
         assertTrue(com.example.update.ChangelogData.releases.first().changes.size >= 6)
     }
+
+    @Test
+    fun stunIsBindingResponseAndMeshCryptoEdgeCasesWork() {
+        val magic = 0x2112A442
+        val txId = ByteArray(12) { 7 }
+        val stunResp = ByteBuffer.allocate(20).apply {
+            putShort(0x0101)
+            putShort(0)
+            putInt(magic)
+            put(txId)
+        }.array()
+        assertTrue(StunClient.isBindingResponse(stunResp, stunResp.size))
+
+        val meshPacket = "MESH\u0004hello-world".toByteArray(Charsets.UTF_8)
+        assertFalse(StunClient.isBindingResponse(meshPacket, meshPacket.size))
+        assertFalse(StunClient.isBindingResponse(stunResp, 10))
+
+        // Large payload (> 1KB MTU threshold) roundtrip through MeshCrypto
+        val key = MeshCrypto.deriveKey("")
+        val largePayload = ByteArray(4096) { (it % 251).toByte() }
+        val encrypted = MeshCrypto.encrypt(largePayload, largePayload.size, key)
+        val decrypted = MeshCrypto.decrypt(encrypted, 0, encrypted.size, key)
+        assertNotNull(decrypted)
+        assertTrue(largePayload.contentEquals(decrypted))
+
+        // Truncated or corrupted packet returns null safely
+        assertNull(MeshCrypto.decrypt(encrypted, 0, 12, key))
+        val ipBytes = MeshCrypto.ipStringToBytes("10.77.15.42")
+        assertNotNull(ipBytes)
+        assertEquals("10.77.15.42", MeshCrypto.bytesToIpString(ipBytes!!))
+    }
 }

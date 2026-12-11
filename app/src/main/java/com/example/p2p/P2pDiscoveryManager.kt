@@ -15,6 +15,7 @@ import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
+import java.util.ArrayDeque
 
 data class DiscoveredPeer(
     val nodeId: String,
@@ -41,6 +42,12 @@ class P2pDiscoveryManager(
     private var beaconSocket: DatagramSocket? = null
     private var beaconBroadcastJob: Job? = null
     private var beaconListenJob: Job? = null
+    private var rescanJob: Job? = null
+    private var resolveTimeoutJob: Job? = null
+
+    private val resolveQueue = ArrayDeque<NsdServiceInfo>()
+    private val resolveLock = Any()
+    private var isResolving = false
 
     private var currentNodeId: String = ""
     private var currentDisplayName: String = ""
@@ -75,15 +82,25 @@ class P2pDiscoveryManager(
 
     fun triggerRescan() {
         if (!isStarted) return
-        scope.launch(Dispatchers.IO) {
+        rescanJob?.cancel()
+        rescanJob = scope.launch(Dispatchers.IO) {
             sendSingleBeacon()
+            stopNsdDiscovery()
+            delay(250L)
+            if (isStarted) {
+                startNsdDiscovery()
+            }
         }
-        stopNsdDiscovery()
-        startNsdDiscovery()
     }
 
     fun stop() {
         isStarted = false
+        rescanJob?.cancel()
+        resolveTimeoutJob?.cancel()
+        synchronized(resolveLock) {
+            resolveQueue.clear()
+            isResolving = false
+        }
         stopNsdDiscovery()
         stopNsdRegistration()
         beaconBroadcastJob?.cancel()
@@ -195,31 +212,77 @@ class P2pDiscoveryManager(
 
     @Suppress("DEPRECATION")
     private fun resolveNsdService(service: NsdServiceInfo) {
-        val manager = nsdManager ?: return
-        runCatching {
+        synchronized(resolveLock) {
+            if (resolveQueue.none { it.serviceName == service.serviceName }) {
+                resolveQueue.addLast(service)
+            }
+            if (!isResolving) {
+                resolveNextFromQueueLocked()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveNextFromQueueLocked() {
+        val manager = nsdManager ?: run {
+            resolveQueue.clear()
+            isResolving = false
+            return
+        }
+        val next = resolveQueue.pollFirst()
+        if (next == null || !isStarted) {
+            isResolving = false
+            return
+        }
+        isResolving = true
+        resolveTimeoutJob?.cancel()
+        resolveTimeoutJob = scope.launch {
+            delay(4000L)
+            onResolveStepFinished()
+        }
+        val started = runCatching {
             manager.resolveService(
-                service,
+                next,
                 object : NsdManager.ResolveListener {
-                    override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+                    override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                        onResolveStepFinished()
+                    }
+
                     override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                        val hostAddress = serviceInfo.host?.hostAddress ?: return
-                        val attrs = serviceInfo.attributes
-                        val peerId = attrs["id"]?.decodeToString() ?: serviceInfo.serviceName
-                        if (peerId == currentNodeId) return
-                        val peerName = attrs["name"]?.decodeToString() ?: serviceInfo.serviceName
-                        val udpPort = attrs["udp"]?.decodeToString()?.toIntOrNull() ?: 0
-                        onPeerDiscovered(
-                            DiscoveredPeer(
-                                nodeId = peerId,
-                                displayName = peerName,
-                                host = hostAddress,
-                                tcpPort = serviceInfo.port,
-                                udpPort = udpPort
+                        try {
+                            val hostAddress = serviceInfo.host?.hostAddress ?: return
+                            val attrs = serviceInfo.attributes
+                            val peerId = attrs["id"]?.decodeToString() ?: serviceInfo.serviceName
+                            if (peerId == currentNodeId) return
+                            val peerName = attrs["name"]?.decodeToString() ?: serviceInfo.serviceName
+                            val udpPort = attrs["udp"]?.decodeToString()?.toIntOrNull() ?: 0
+                            onPeerDiscovered(
+                                DiscoveredPeer(
+                                    nodeId = peerId,
+                                    displayName = peerName,
+                                    host = hostAddress,
+                                    tcpPort = serviceInfo.port,
+                                    udpPort = udpPort
+                                )
                             )
-                        )
+                        } finally {
+                            onResolveStepFinished()
+                        }
                     }
                 }
             )
+            true
+        }.getOrDefault(false)
+        if (!started) {
+            onResolveStepFinished()
+        }
+    }
+
+    private fun onResolveStepFinished() {
+        resolveTimeoutJob?.cancel()
+        synchronized(resolveLock) {
+            isResolving = false
+            resolveNextFromQueueLocked()
         }
     }
 

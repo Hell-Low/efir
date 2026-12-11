@@ -4,6 +4,7 @@ import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.example.p2p.NodeCodeCodec
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,15 +16,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.nio.ByteBuffer
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.SecretKey
 
 data class MeshTunnelPeer(
@@ -63,8 +69,19 @@ object MeshTunnelEngine {
     private const val PKT_PUNCH_ACK: Byte = 0x02
     private const val PKT_TUN_IP: Byte = 0x03
     private const val PKT_APP_FRAME: Byte = 0x04
+    private const val PKT_APP_FRAG: Byte = 0x05
+
+    private const val MAX_UDP_RECEIVE_BUFFER = 65_507
+    private const val MAX_SINGLE_APP_ENCRYPTED_BYTES = 1050
+    private const val APP_FRAG_CHUNK_BYTES = 900
+    private const val PUNCH_TARGET_TTL_MS = 90_000L
+    private const val APP_FRAG_TTL_MS = 30_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val stunRandom = SecureRandom()
+    private val fragIdGenerator = AtomicLong(System.nanoTime())
+    private val bytesTxCounter = AtomicLong(0L)
+    private val bytesRxCounter = AtomicLong(0L)
 
     private var udpSocket: DatagramSocket? = null
     private var receiveJob: Job? = null
@@ -96,15 +113,51 @@ object MeshTunnelEngine {
     @Volatile
     private var isInitialized = false
 
+    @Volatile
+    private var pendingStunTxId: ByteArray? = null
+
+    @Volatile
+    private var pendingStunDeferred: CompletableDeferred<StunEndpoint?>? = null
+
     private var appFrameListener: ((senderNodeId: String, jsonFrame: String) -> Unit)? = null
     private var peerUpdateListener: ((MeshTunnelPeer) -> Unit)? = null
 
     private val peerByNodeId = ConcurrentHashMap<String, MeshTunnelPeer>()
     private val nodeIdByMeshIp = ConcurrentHashMap<String, String>()
-    private val pendingPunchTargets = ConcurrentHashMap<String, InetSocketAddress>()
+    private val pendingPunchTargets = ConcurrentHashMap<String, PendingPunchTarget>()
+    private val pendingAppFragments = ConcurrentHashMap<Long, AppFragmentBuffer>()
 
     private val _vpnState = MutableStateFlow(MeshVpnState())
     val vpnState: StateFlow<MeshVpnState> = _vpnState.asStateFlow()
+
+    private data class PendingPunchTarget(
+        val address: InetSocketAddress,
+        val createdAtMs: Long = System.currentTimeMillis()
+    )
+
+    private class AppFragmentBuffer(
+        val totalFrags: Int,
+        val createdAtMs: Long = System.currentTimeMillis()
+    ) {
+        private val parts = arrayOfNulls<ByteArray>(totalFrags)
+        private var received = 0
+
+        @Synchronized
+        fun addPart(index: Int, bytes: ByteArray): ByteArray? {
+            if (index !in parts.indices) return null
+            if (parts[index] == null) {
+                parts[index] = bytes
+                received++
+            }
+            if (received < totalFrags) return null
+            val out = ByteArrayOutputStream()
+            for (p in parts) {
+                if (p == null) return null
+                out.write(p)
+            }
+            return out.toByteArray()
+        }
+    }
 
     fun initialize(
         nodeId: String,
@@ -162,9 +215,31 @@ object MeshTunnelEngine {
         stunJob?.cancel()
         stunJob = scope.launch {
             _vpnState.update { it.copy(stunStatus = "STUN-поиск внешнего канала…") }
-            val endpoint = StunClient.discoverPublicEndpoint(socket)
-            if (endpoint != null) {
-                val globalCode = NodeCodeCodec.encodeGlobal(endpoint.publicIp, endpoint.publicPort)
+            var resolved: StunEndpoint? = null
+            for ((host, port) in StunClient.STUN_SERVERS) {
+                val txId = ByteArray(12)
+                stunRandom.nextBytes(txId)
+                val req = StunClient.buildBindingRequest(txId)
+                val deferred = CompletableDeferred<StunEndpoint?>()
+                pendingStunTxId = txId
+                pendingStunDeferred = deferred
+
+                val sent = runCatching {
+                    val addr = InetAddress.getByName(host)
+                    socket.send(DatagramPacket(req, req.size, addr, port))
+                    true
+                }.getOrDefault(false)
+
+                if (sent) {
+                    resolved = withTimeoutOrNull(1800L) { deferred.await() }
+                }
+                if (resolved != null) break
+            }
+            pendingStunTxId = null
+            pendingStunDeferred = null
+
+            if (resolved != null) {
+                val globalCode = NodeCodeCodec.encodeGlobal(resolved.publicIp, resolved.publicPort)
                 _vpnState.update {
                     it.copy(
                         globalInviteCode = globalCode,
@@ -187,7 +262,7 @@ object MeshTunnelEngine {
             runCatching {
                 val addr = InetAddress.getByName(host)
                 val target = InetSocketAddress(addr, udpPort)
-                pendingPunchTargets["$host:$udpPort"] = target
+                pendingPunchTargets["$host:$udpPort"] = PendingPunchTarget(target)
                 repeat(4) {
                     sendPunchHello(target)
                     delay(250L)
@@ -207,19 +282,54 @@ object MeshTunnelEngine {
         val plainBytes = jsonPayload.toByteArray(Charsets.UTF_8)
         val encrypted = MeshCrypto.encrypt(plainBytes, plainBytes.size, aesKey)
 
-        val packet = ByteArray(4 + 1 + 1 + 1 + targetBytes.size + encrypted.size)
-        writeMagic(packet)
-        packet[4] = PKT_APP_FRAME
-        packet[5] = 4 // TTL hops
-        packet[6] = targetBytes.size.toByte()
-        System.arraycopy(targetBytes, 0, packet, 7, targetBytes.size)
-        System.arraycopy(encrypted, 0, packet, 7 + targetBytes.size, encrypted.size)
+        if (encrypted.size <= MAX_SINGLE_APP_ENCRYPTED_BYTES) {
+            val packet = ByteArray(4 + 1 + 1 + 1 + targetBytes.size + encrypted.size)
+            writeMagic(packet)
+            packet[4] = PKT_APP_FRAME
+            packet[5] = 4 // TTL hops
+            packet[6] = targetBytes.size.toByte()
+            System.arraycopy(targetBytes, 0, packet, 7, targetBytes.size)
+            System.arraycopy(encrypted, 0, packet, 7 + targetBytes.size, encrypted.size)
 
-        return runCatching {
-            socket.send(DatagramPacket(packet, packet.size, nextHop))
-            _vpnState.update { it.copy(bytesEncryptedTx = it.bytesEncryptedTx + encrypted.size) }
-            true
-        }.getOrDefault(false)
+            return runCatching {
+                socket.send(DatagramPacket(packet, packet.size, nextHop))
+                val txTotal = bytesTxCounter.addAndGet(encrypted.size.toLong())
+                _vpnState.update { it.copy(bytesEncryptedTx = txTotal) }
+                true
+            }.getOrDefault(false)
+        }
+
+        // Split oversized encrypted app frames into MTU-safe UDP fragments (PKT_APP_FRAG)
+        val totalFrags = (encrypted.size + APP_FRAG_CHUNK_BYTES - 1) / APP_FRAG_CHUNK_BYTES
+        if (totalFrags > 256) return false
+        val transferId = fragIdGenerator.incrementAndGet()
+
+        var offset = 0
+        for (fragIdx in 0 until totalFrags) {
+            val chunkLen = minOf(APP_FRAG_CHUNK_BYTES, encrypted.size - offset)
+            val headerLen = 7 + targetBytes.size + 12
+            val packet = ByteArray(headerLen + chunkLen)
+            writeMagic(packet)
+            packet[4] = PKT_APP_FRAG
+            packet[5] = 4 // TTL hops
+            packet[6] = targetBytes.size.toByte()
+            System.arraycopy(targetBytes, 0, packet, 7, targetBytes.size)
+            val metaBuf = ByteBuffer.wrap(packet, 7 + targetBytes.size, 12)
+            metaBuf.putLong(transferId)
+            metaBuf.putShort(fragIdx.toShort())
+            metaBuf.putShort(totalFrags.toShort())
+            System.arraycopy(encrypted, offset, packet, headerLen, chunkLen)
+            offset += chunkLen
+
+            val sent = runCatching {
+                socket.send(DatagramPacket(packet, packet.size, nextHop))
+                true
+            }.getOrDefault(false)
+            if (!sent) return false
+        }
+        val txTotal = bytesTxCounter.addAndGet(encrypted.size.toLong())
+        _vpnState.update { it.copy(bytesEncryptedTx = txTotal) }
+        return true
     }
 
     fun getMeshPeersSnapshot(): List<MeshTunnelPeer> = peerByNodeId.values.toList()
@@ -270,11 +380,15 @@ object MeshTunnelEngine {
         receiveJob?.cancel()
         keepaliveJob?.cancel()
         stunJob?.cancel()
+        pendingStunDeferred?.cancel()
+        pendingStunDeferred = null
+        pendingStunTxId = null
         runCatching { udpSocket?.close() }
         udpSocket = null
         peerByNodeId.clear()
         nodeIdByMeshIp.clear()
         pendingPunchTargets.clear()
+        pendingAppFragments.clear()
     }
 
     private fun bindMeshSocket(): DatagramSocket {
@@ -291,7 +405,7 @@ object MeshTunnelEngine {
     private fun startReceiveLoop(socket: DatagramSocket) {
         receiveJob?.cancel()
         receiveJob = scope.launch {
-            val buf = ByteArray(4096)
+            val buf = ByteArray(MAX_UDP_RECEIVE_BUFFER)
             while (isActive && !socket.isClosed) {
                 val packet = DatagramPacket(buf, buf.size)
                 val received = runCatching {
@@ -301,6 +415,17 @@ object MeshTunnelEngine {
                 if (!received) break
 
                 val len = packet.length
+                if (StunClient.isBindingResponse(buf, len)) {
+                    val txId = pendingStunTxId
+                    val deferred = pendingStunDeferred
+                    if (txId != null && deferred != null && !deferred.isCompleted) {
+                        StunClient.parseBindingResponse(buf, len, txId)?.let { endpoint ->
+                            deferred.complete(endpoint)
+                        }
+                    }
+                    continue
+                }
+
                 val senderAddr = packet.address ?: continue
                 val senderPort = packet.port
                 if (len < 6 || !hasMagic(buf)) continue
@@ -310,6 +435,7 @@ object MeshTunnelEngine {
                     PKT_PUNCH_ACK -> handlePunchAck(buf, len, senderAddr, senderPort)
                     PKT_TUN_IP -> handleIncomingTunPacket(buf, len)
                     PKT_APP_FRAME -> handleIncomingAppFrame(buf, len)
+                    PKT_APP_FRAG -> handleIncomingAppFragment(buf, len)
                 }
             }
         }
@@ -321,18 +447,28 @@ object MeshTunnelEngine {
             while (isActive) {
                 delay(2500L)
                 val now = System.currentTimeMillis()
+                pendingPunchTargets.entries.removeIf { now - it.value.createdAtMs > PUNCH_TARGET_TTL_MS }
                 pendingPunchTargets.values.forEach { target ->
-                    sendPunchHello(target)
+                    sendPunchHello(target.address)
                 }
+                pendingAppFragments.entries.removeIf { now - it.value.createdAtMs > APP_FRAG_TTL_MS }
+
                 peerByNodeId.values.filter { it.hops == 1 }.forEach { peer ->
                     if (now - peer.lastSeenAt < 45_000L) {
                         val target = InetSocketAddress(peer.endpointHost, peer.endpointPort)
                         sendPunchHello(target)
                     } else {
                         peerByNodeId.remove(peer.nodeId)
+                        nodeIdByMeshIp.remove(peer.meshIp, peer.nodeId)
                     }
                 }
-                _vpnState.update { it.copy(activeMeshPeers = peerByNodeId.size) }
+                _vpnState.update {
+                    it.copy(
+                        activeMeshPeers = peerByNodeId.size,
+                        bytesEncryptedTx = bytesTxCounter.get(),
+                        bytesEncryptedRx = bytesRxCounter.get()
+                    )
+                }
             }
         }
     }
@@ -514,7 +650,7 @@ object MeshTunnelEngine {
 
         runCatching {
             socket.send(DatagramPacket(out, out.size, nextHop))
-            _vpnState.update { it.copy(bytesEncryptedTx = it.bytesEncryptedTx + encrypted.size) }
+            bytesTxCounter.addAndGet(encrypted.size.toLong())
         }
     }
 
@@ -523,7 +659,7 @@ object MeshTunnelEngine {
         val ttl = buf[5].toInt() and 0xFF
         val dstIp = MeshCrypto.bytesToIpString(buf, 6)
         val encLen = len - 10
-        _vpnState.update { it.copy(bytesEncryptedRx = it.bytesEncryptedRx + encLen) }
+        bytesRxCounter.addAndGet(encLen.toLong())
 
         if (dstIp == myMeshIp) {
             val plainIpPacket = MeshCrypto.decrypt(buf, 10, encLen, aesKey) ?: return
@@ -550,16 +686,11 @@ object MeshTunnelEngine {
         val targetNodeId = String(buf, 7, targetLen, Charsets.UTF_8)
         val encOffset = 7 + targetLen
         val encLen = len - encOffset
-        _vpnState.update { it.copy(bytesEncryptedRx = it.bytesEncryptedRx + encLen) }
+        val rxTotal = bytesRxCounter.addAndGet(encLen.toLong())
+        _vpnState.update { it.copy(bytesEncryptedRx = rxTotal) }
 
         if (targetNodeId == myNodeId) {
-            val plain = MeshCrypto.decrypt(buf, encOffset, encLen, aesKey) ?: return
-            val wrapper = runCatching { JSONObject(String(plain, Charsets.UTF_8)) }.getOrNull() ?: return
-            val senderId = wrapper.optString("senderId")
-            val innerJson = wrapper.optString("payload")
-            if (senderId.isNotBlank() && innerJson.isNotBlank()) {
-                appFrameListener?.invoke(senderId, innerJson)
-            }
+            dispatchDecryptedAppPayload(buf, encOffset, encLen)
         } else if (ttl > 1) {
             val peer = peerByNodeId[targetNodeId] ?: return
             val nextHop = resolveNextHopEndpoint(peer) ?: return
@@ -567,6 +698,52 @@ object MeshTunnelEngine {
             runCatching {
                 udpSocket?.send(DatagramPacket(buf, len, nextHop))
             }
+        }
+    }
+
+    private fun handleIncomingAppFragment(buf: ByteArray, len: Int) {
+        if (len < 20) return
+        val ttl = buf[5].toInt() and 0xFF
+        val targetLen = buf[6].toInt() and 0xFF
+        val headerLen = 7 + targetLen + 12
+        if (headerLen >= len) return
+        val targetNodeId = String(buf, 7, targetLen, Charsets.UTF_8)
+
+        if (targetNodeId == myNodeId) {
+            val meta = ByteBuffer.wrap(buf, 7 + targetLen, 12)
+            val transferId = meta.getLong()
+            val fragIdx = meta.getShort().toInt() and 0xFFFF
+            val totalFrags = meta.getShort().toInt() and 0xFFFF
+            if (totalFrags !in 1..256 || fragIdx !in 0 until totalFrags) return
+
+            val chunkLen = len - headerLen
+            bytesRxCounter.addAndGet(chunkLen.toLong())
+            val chunk = buf.copyOfRange(headerLen, len)
+            val fragBuffer = pendingAppFragments.getOrPut(transferId) {
+                AppFragmentBuffer(totalFrags)
+            }
+            val assembled = fragBuffer.addPart(fragIdx, chunk) ?: return
+            pendingAppFragments.remove(transferId)
+            val rxTotal = bytesRxCounter.get()
+            _vpnState.update { it.copy(bytesEncryptedRx = rxTotal) }
+            dispatchDecryptedAppPayload(assembled, 0, assembled.size)
+        } else if (ttl > 1) {
+            val peer = peerByNodeId[targetNodeId] ?: return
+            val nextHop = resolveNextHopEndpoint(peer) ?: return
+            buf[5] = (ttl - 1).toByte()
+            runCatching {
+                udpSocket?.send(DatagramPacket(buf, len, nextHop))
+            }
+        }
+    }
+
+    private fun dispatchDecryptedAppPayload(encBuf: ByteArray, offset: Int, length: Int) {
+        val plain = MeshCrypto.decrypt(encBuf, offset, length, aesKey) ?: return
+        val wrapper = runCatching { JSONObject(String(plain, Charsets.UTF_8)) }.getOrNull() ?: return
+        val senderId = wrapper.optString("senderId")
+        val innerJson = wrapper.optString("payload")
+        if (senderId.isNotBlank() && innerJson.isNotBlank()) {
+            appFrameListener?.invoke(senderId, innerJson)
         }
     }
 

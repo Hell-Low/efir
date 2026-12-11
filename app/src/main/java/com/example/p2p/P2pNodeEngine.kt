@@ -94,6 +94,7 @@ class P2pNodeEngine(context: Context) {
     private val sessions = ConcurrentHashMap<String, PeerSession>()
     private val typingClearJobs = ConcurrentHashMap<String, Job>()
     private val pendingIncomingMedia = ConcurrentHashMap<String, IncomingMediaBuffer>()
+    private val failedConnectCooldown = ConcurrentHashMap<String, Long>()
 
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
@@ -244,6 +245,7 @@ class P2pNodeEngine(context: Context) {
                 gossipJob = scope.launch {
                     while (isActive && isStarted) {
                         delay(6000L)
+                        evictStaleIncomingMedia()
                         broadcastMeshGossip()
                     }
                 }
@@ -621,10 +623,18 @@ class P2pNodeEngine(context: Context) {
             }
             offset += len
             val chunkPkt = P2pPacket.MediaChunk(transferId, idx, chunkB64)
+            var sentAnyChunk = false
             targets.forEach { targetId ->
-                sendPacketToPeer(targetId, chunkPkt)
+                if (sendPacketToPeer(targetId, chunkPkt)) sentAnyChunk = true
             }
-            if (totalChunks > 1) delay(4L)
+            if (!sentAnyChunk) {
+                _events.tryEmit("Передача файла прервана — узел отключился")
+                return
+            }
+            if (totalChunks > 1) {
+                val hasActiveTcp = targets.any { sessions[it]?.isActive() == true }
+                delay(if (hasActiveTcp) 4L else 12L)
+            }
         }
         if (roomId.isNotBlank()) {
             markMessageDelivered(conversationId, msgId)
@@ -794,6 +804,16 @@ class P2pNodeEngine(context: Context) {
             return true
         }
 
+        // For large media packets, prefer establishing a direct TCP session before UDP mesh relay
+        val isLargeMedia = packet is P2pPacket.MediaInit || packet is P2pPacket.MediaChunk
+        if (isLargeMedia) {
+            val openedTcp = ensureOrGetSession(peerId)
+            if (openedTcp != null) {
+                openedTcp.send(packet)
+                return true
+            }
+        }
+
         // Try encrypted Mesh-VPN UDP tunnel (works across NAT / STUN hole punch + multi-hop UDP!)
         val wrappedForTunnel = JSONObject().apply {
             put("senderId", nodeId)
@@ -821,11 +841,13 @@ class P2pNodeEngine(context: Context) {
             }
         }
 
-        // Fallback: open direct TCP socket if endpoint known
-        val opened = ensureOrGetSession(peerId)
-        if (opened != null) {
-            opened.send(packet)
-            return true
+        // Fallback: open direct TCP socket if endpoint known (skipped if already tried above)
+        if (!isLargeMedia) {
+            val opened = ensureOrGetSession(peerId)
+            if (opened != null) {
+                opened.send(packet)
+                return true
+            }
         }
         return false
     }
@@ -834,10 +856,18 @@ class P2pNodeEngine(context: Context) {
         sessions[peerId]?.takeIf { it.isActive() }?.let { return it }
         val peer = _peers.value.firstOrNull { it.id == peerId } ?: return null
         if (peer.host.isBlank() || peer.tcpPort <= 0) return null
+        val now = System.currentTimeMillis()
+        val lastFail = failedConnectCooldown[peerId]
+        if (lastFail != null && now - lastFail < FAILED_CONNECT_COOLDOWN_MS) {
+            return null
+        }
         return runCatching {
             val socket = Socket()
             socket.connect(InetSocketAddress(peer.host, peer.tcpPort), CONNECT_TIMEOUT_MS)
+            failedConnectCooldown.remove(peerId)
             handleConnectedSocket(socket, provisionalPeerId = peerId)
+        }.onFailure {
+            failedConnectCooldown[peerId] = System.currentTimeMillis()
         }.getOrNull()
     }
 
@@ -850,6 +880,7 @@ class P2pNodeEngine(context: Context) {
         provisionalPeerId: String?
     ): PeerSession {
         socket.tcpNoDelay = true
+        runCatching { socket.keepAlive = true }
         val remoteIp = socket.inetAddress?.hostAddress ?: "0.0.0.0"
         val session = PeerSession(socket = socket, remoteIp = remoteIp)
 
@@ -929,6 +960,7 @@ class P2pNodeEngine(context: Context) {
             session.close()
             if (resolvedPeerId != null) {
                 sessions.remove(resolvedPeerId, session)
+                pendingIncomingMedia.entries.removeIf { it.value.senderPeerId == resolvedPeerId }
                 updatePeerState(resolvedPeerId, PeerConnectionState.DISCOVERED)
                 val activeCall = _callState.value
                 val callPeerId = when (activeCall) {
@@ -1085,7 +1117,7 @@ class P2pNodeEngine(context: Context) {
             }
 
             is P2pPacket.DeliveryAck -> {
-                markMessageDelivered(senderPeerId, packet.messageId)
+                markMessageDeliveredAnywhere(senderPeerId, packet.messageId)
             }
 
             is P2pPacket.Typing -> {
@@ -1195,8 +1227,15 @@ class P2pNodeEngine(context: Context) {
         val packet = P2pPacket.MeshGossip(senderId = nodeId, entries = entries)
         sessions.values.forEach { session ->
             if (session.isActive()) {
-                session.send(packet)
+                scope.launch { session.send(packet) }
             }
+        }
+    }
+
+    private fun evictStaleIncomingMedia() {
+        val now = System.currentTimeMillis()
+        pendingIncomingMedia.entries.removeIf {
+            now - it.value.lastActivityMs > INCOMING_MEDIA_TTL_MS
         }
     }
 
@@ -1388,6 +1427,24 @@ class P2pNodeEngine(context: Context) {
         scope.launch { repository.markMessageDelivered(messageId) }
     }
 
+    private fun markMessageDeliveredAnywhere(preferredConversationId: String, messageId: String) {
+        _messagesByPeer.update { map ->
+            val directList = map[preferredConversationId]
+            if (directList != null && directList.any { it.id == messageId }) {
+                return@update map + (preferredConversationId to directList.map {
+                    if (it.id == messageId) it.copy(delivered = true) else it
+                })
+            }
+            val matchedEntry = map.entries.firstOrNull { entry ->
+                entry.value.any { it.id == messageId }
+            } ?: return@update map
+            map + (matchedEntry.key to matchedEntry.value.map {
+                if (it.id == messageId) it.copy(delivered = true) else it
+            })
+        }
+        scope.launch { repository.markMessageDelivered(messageId) }
+    }
+
     private class PeerSession(
         val socket: Socket,
         val remoteIp: String
@@ -1427,8 +1484,13 @@ class P2pNodeEngine(context: Context) {
         private val chunks = arrayOfNulls<ByteArray>(init.totalChunks)
         private var receivedCount = 0
 
+        @Volatile
+        var lastActivityMs: Long = System.currentTimeMillis()
+            private set
+
         @Synchronized
         fun addChunk(index: Int, data: ByteArray): ByteArray? {
+            lastActivityMs = System.currentTimeMillis()
             if (index !in chunks.indices) return null
             if (chunks[index] == null) {
                 chunks[index] = data
@@ -1451,6 +1513,8 @@ class P2pNodeEngine(context: Context) {
         private const val KEY_DISPLAY_NAME = "display_name"
         private const val KEY_MESH_PASSPHRASE = "mesh_passphrase"
         private const val CONNECT_TIMEOUT_MS = 4500
+        private const val FAILED_CONNECT_COOLDOWN_MS = 12_000L
+        private const val INCOMING_MEDIA_TTL_MS = 180_000L
 
         @Volatile
         private var INSTANCE: P2pNodeEngine? = null

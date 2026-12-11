@@ -148,18 +148,27 @@ fun QrShareDialog(
     )
 }
 
+private class QrCameraHolder {
+    var provider: ProcessCameraProvider? = null
+    @Volatile
+    var disposed: Boolean = false
+}
+
 @Composable
 fun QrScannerDialog(
     onCodeScanned: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
+    val cameraHolder = remember { QrCameraHolder() }
     var alreadyHandled by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
         onDispose {
+            cameraHolder.disposed = true
+            runCatching { cameraHolder.provider?.unbindAll() }
+            cameraHolder.provider = null
             cameraExecutor.shutdown()
         }
     }
@@ -178,8 +187,11 @@ fun QrScannerDialog(
                     val previewView = PreviewView(ctx)
                     val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                     cameraProviderFuture.addListener({
+                        if (cameraHolder.disposed) return@addListener
                         runCatching {
                             val cameraProvider = cameraProviderFuture.get()
+                            if (cameraHolder.disposed) return@runCatching
+                            cameraHolder.provider = cameraProvider
                             val preview = Preview.Builder().build().also {
                                 it.surfaceProvider = previewView.surfaceProvider
                             }
@@ -191,7 +203,7 @@ fun QrScannerDialog(
 
                             analysis.setAnalyzer(cameraExecutor) { imageProxy ->
                                 try {
-                                    if (alreadyHandled) return@setAnalyzer
+                                    if (alreadyHandled || cameraHolder.disposed) return@setAnalyzer
                                     val yPlane = imageProxy.planes.firstOrNull() ?: return@setAnalyzer
                                     val width = imageProxy.width
                                     val height = imageProxy.height
@@ -215,7 +227,9 @@ fun QrScannerDialog(
                                         if (code.isNotBlank()) {
                                             alreadyHandled = true
                                             ContextCompat.getMainExecutor(ctx).execute {
-                                                onCodeScanned(code)
+                                                if (!cameraHolder.disposed) {
+                                                    onCodeScanned(code)
+                                                }
                                             }
                                         }
                                     }

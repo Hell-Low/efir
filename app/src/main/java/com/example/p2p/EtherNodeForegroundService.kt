@@ -21,14 +21,22 @@ class EtherNodeForegroundService : Service() {
         }
 
         val notification = EtherNotificationHelper.buildForegroundServiceNotification(this)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                EtherNotificationHelper.SERVICE_NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
-            )
-        } else {
-            startForeground(EtherNotificationHelper.SERVICE_NOTIFICATION_ID, notification)
+        val startedForeground = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    EtherNotificationHelper.SERVICE_NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                )
+            } else {
+                startForeground(EtherNotificationHelper.SERVICE_NOTIFICATION_ID, notification)
+            }
+            true
+        }.getOrDefault(false)
+
+        if (!startedForeground) {
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         isServiceRunning = true
@@ -58,10 +66,12 @@ class EtherNodeForegroundService : Service() {
             val intent = Intent(context, EtherNodeForegroundService::class.java).apply {
                 action = ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }
 
@@ -69,7 +79,9 @@ class EtherNodeForegroundService : Service() {
             val intent = Intent(context, EtherNodeForegroundService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            runCatching {
+                context.startService(intent)
+            }
         }
     }
 }

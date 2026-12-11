@@ -271,7 +271,7 @@ class VoiceCallEngine(
         var seq = 0
         var lastKeepaliveAt = 0L
 
-        runCatching {
+        try {
             record.startRecording()
             while (isCallActive && scope.isActive) {
                 val read = record.read(pcmBuffer, 0, pcmBuffer.size)
@@ -310,8 +310,14 @@ class VoiceCallEngine(
                     DatagramPacket(packetBuffer, packetLen, remoteAddress, remoteUdpPort)
                 )
             }
-        }.onFailure {
-            Log.d(TAG, "Capture loop ended: ${it.message}")
+        } catch (t: Throwable) {
+            Log.d(TAG, "Capture loop ended: ${t.message}")
+        } finally {
+            runCatching { record.stop() }
+            runCatching { record.release() }
+            if (audioRecord === record) {
+                audioRecord = null
+            }
         }
     }
 
@@ -350,7 +356,7 @@ class VoiceCallEngine(
         audioTrack = track
 
         val recvBuf = ByteArray(64 * 1024)
-        runCatching {
+        try {
             track.play()
             while (isCallActive && scope.isActive) {
                 val socket = udpSocket ?: break
@@ -385,8 +391,16 @@ class VoiceCallEngine(
 
                 track.write(recvBuf, HEADER_SIZE, pcmLen)
             }
-        }.onFailure {
-            Log.d(TAG, "Playback loop ended: ${it.message}")
+        } catch (t: Throwable) {
+            Log.d(TAG, "Playback loop ended: ${t.message}")
+        } finally {
+            runCatching { track.pause() }
+            runCatching { track.flush() }
+            runCatching { track.stop() }
+            runCatching { track.release() }
+            if (audioTrack === track) {
+                audioTrack = null
+            }
         }
     }
 

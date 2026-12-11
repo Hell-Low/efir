@@ -164,21 +164,26 @@ fun ChatScreen(
             return
         }
         stopAudioPlayback()
+        var player: MediaPlayer? = null
         runCatching {
-            val mp = MediaPlayer().apply {
-                setDataSource(path)
-                prepare()
-                setOnCompletionListener {
-                    playingAudioId = null
-                    audioProgress = 0f
-                    runCatching { release() }
+            val mp = MediaPlayer()
+            player = mp
+            mp.setDataSource(path)
+            mp.prepare()
+            mp.setOnCompletionListener {
+                playingAudioId = null
+                audioProgress = 0f
+                runCatching { mp.release() }
+                if (activeMediaPlayer === mp) {
                     activeMediaPlayer = null
                 }
-                start()
             }
+            mp.start()
             activeMediaPlayer = mp
             playingAudioId = message.id
             audioProgress = 0f
+        }.onFailure {
+            runCatching { player?.release() }
         }
     }
 
@@ -618,6 +623,14 @@ private fun EmptyChatBanner(modifier: Modifier = Modifier) {
     }
 }
 
+private val sharedTimeFormatter = ThreadLocal.withInitial {
+    SimpleDateFormat("HH:mm", Locale.getDefault())
+}
+
+internal fun formatTimeHHmm(timestamp: Long): String {
+    return sharedTimeFormatter.get()?.format(Date(timestamp)).orEmpty()
+}
+
 @Composable
 private fun MessageBubble(
     message: ChatMessage,
@@ -628,9 +641,8 @@ private fun MessageBubble(
     onToggleAudio: () -> Unit,
     onOpenFile: () -> Unit
 ) {
-    val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val formattedTime = remember(message.timestamp) {
-        timeFormatter.format(Date(message.timestamp))
+        formatTimeHHmm(message.timestamp)
     }
 
     Row(
@@ -995,24 +1007,47 @@ private fun AnimatedGifView(
     modifier: Modifier = Modifier
 ) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        AndroidView(
-            factory = { ctx ->
-                ImageView(ctx).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                }
-            },
-            update = { imageView ->
+        val decodedDrawable by produceState<android.graphics.drawable.Drawable?>(
+            initialValue = null,
+            key1 = file.absolutePath
+        ) {
+            value = withContext(Dispatchers.IO) {
                 runCatching {
                     val source = ImageDecoder.createSource(file)
-                    val drawable = ImageDecoder.decodeDrawable(source)
-                    imageView.setImageDrawable(drawable)
-                    if (drawable is AnimatedImageDrawable) {
+                    ImageDecoder.decodeDrawable(source)
+                }.getOrNull()
+            }
+        }
+        val drawable = decodedDrawable
+        if (drawable != null) {
+            AndroidView(
+                factory = { ctx ->
+                    ImageView(ctx).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                    }
+                },
+                update = { imageView ->
+                    if (imageView.drawable !== drawable) {
+                        imageView.setImageDrawable(drawable)
+                    }
+                    if (drawable is AnimatedImageDrawable && !drawable.isRunning) {
                         drawable.start()
                     }
-                }
-            },
-            modifier = modifier
-        )
+                },
+                onRelease = { imageView ->
+                    val current = imageView.drawable
+                    if (current is AnimatedImageDrawable) {
+                        current.stop()
+                    }
+                    imageView.setImageDrawable(null)
+                },
+                modifier = modifier
+            )
+        } else {
+            Box(
+                modifier = modifier.background(Color.Black.copy(alpha = 0.2f))
+            )
+        }
     } else {
         AsyncImage(
             model = file,
@@ -1071,6 +1106,9 @@ private fun MediaViewerDialog(
                                     start()
                                 }
                             }
+                        },
+                        onRelease = { videoView ->
+                            runCatching { videoView.stopPlayback() }
                         },
                         modifier = Modifier
                             .fillMaxWidth()

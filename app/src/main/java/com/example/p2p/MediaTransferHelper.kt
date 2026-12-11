@@ -1,5 +1,6 @@
 package com.example.p2p
 
+import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -61,6 +62,29 @@ object MediaTransferHelper {
                 else -> MessageMediaType.FILE
             }
 
+            if (mediaType == MessageMediaType.IMAGE) {
+                val optimized = prepareOptimizedImageFromUri(resolver, uri, rawMime.ifBlank { "image/jpeg" })
+                    ?: return MediaPrepareResult.Failed
+                val (finalBytes, finalMime, finalExt) = optimized
+                if (finalBytes.size > MAX_MEDIA_BYTES) {
+                    return MediaPrepareResult.TooLarge
+                }
+                val id = UUID.randomUUID().toString()
+                val cleanName = originalName.ifBlank { "$id.$finalExt" }
+                val destFile = File(mediaDir(context), "$id.$finalExt")
+                FileOutputStream(destFile).use { it.write(finalBytes) }
+
+                return MediaPrepareResult.Ready(
+                    PreparedMediaAttachment(
+                        mediaType = MessageMediaType.IMAGE,
+                        mimeType = finalMime,
+                        fileName = cleanName,
+                        localFile = destFile,
+                        bytes = finalBytes
+                    )
+                )
+            }
+
             val rawBytes = resolver.openInputStream(uri)?.use { input ->
                 val out = ByteArrayOutputStream()
                 val buf = ByteArray(16 * 1024)
@@ -69,7 +93,7 @@ object MediaTransferHelper {
                     val read = input.read(buf)
                     if (read <= 0) break
                     total += read
-                    if (total > MAX_MEDIA_BYTES && mediaType != MessageMediaType.IMAGE) {
+                    if (total > MAX_MEDIA_BYTES) {
                         return MediaPrepareResult.TooLarge
                     }
                     out.write(buf, 0, read)
@@ -78,7 +102,7 @@ object MediaTransferHelper {
             } ?: return MediaPrepareResult.Failed
 
             val (finalBytes, finalMime, finalExt) = when (mediaType) {
-                MessageMediaType.IMAGE -> optimizeImageBytes(rawBytes, rawMime.ifBlank { "image/jpeg" })
+                MessageMediaType.IMAGE -> return MediaPrepareResult.Failed
                 MessageMediaType.GIF -> Triple(rawBytes, "image/gif", "gif")
                 MessageMediaType.VIDEO -> {
                     val ext = extFromName.ifBlank {
@@ -175,31 +199,83 @@ object MediaTransferHelper {
         return runCatching { Base64.decode(base64, Base64.DEFAULT) }.getOrNull()
     }
 
-    private fun optimizeImageBytes(rawBytes: ByteArray, fallbackMime: String): Triple<ByteArray, String, String> {
+    private fun prepareOptimizedImageFromUri(
+        resolver: ContentResolver,
+        uri: Uri,
+        fallbackMime: String
+    ): Triple<ByteArray, String, String>? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+        resolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        } ?: return null
+
         val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-        if (maxDim <= 0) {
-            return Triple(rawBytes, fallbackMime, "jpg")
+        val knownSize = queryFileSize(resolver, uri)
+
+        // Small image fast path: preserve original bytes without re-encoding
+        if (maxDim in 1..1600 && knownSize in 1L..900_000L) {
+            val raw = readStreamCapped(resolver, uri, 950_000L)
+            if (raw != null) {
+                val ext = if (fallbackMime.contains("png")) "png" else "jpg"
+                return Triple(raw, fallbackMime, ext)
+            }
         }
 
-        if (rawBytes.size <= 900_000 && maxDim <= 1600) {
-            val ext = if (fallbackMime.contains("png")) "png" else "jpg"
-            return Triple(rawBytes, fallbackMime, ext)
+        if (maxDim <= 0) {
+            val raw = readStreamCapped(resolver, uri, MAX_MEDIA_BYTES) ?: return null
+            return Triple(raw, fallbackMime, "jpg")
         }
 
         var sampleSize = 1
         while (maxDim / sampleSize > 1600) {
             sampleSize *= 2
         }
+
         val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-            ?: return Triple(rawBytes, fallbackMime, "jpg")
+        val decoded = resolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return null
+
+        val curMax = maxOf(decoded.width, decoded.height)
+        val finalBitmap = if (curMax > 1600) {
+            val scale = 1600f / curMax.toFloat()
+            val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
+            val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
+                if (it !== decoded) decoded.recycle()
+            }
+        } else {
+            decoded
+        }
 
         val out = ByteArrayOutputStream()
-        decoded.compress(Bitmap.CompressFormat.JPEG, 85, out)
-        decoded.recycle()
+        finalBitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        finalBitmap.recycle()
         return Triple(out.toByteArray(), "image/jpeg", "jpg")
+    }
+
+    private fun readStreamCapped(resolver: ContentResolver, uri: Uri, maxBytes: Long): ByteArray? {
+        return resolver.openInputStream(uri)?.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) return null
+                out.write(buf, 0, read)
+            }
+            out.toByteArray()
+        }
+    }
+
+    private fun queryFileSize(resolver: ContentResolver, uri: Uri): Long {
+        return runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(0) else -1L
+            } ?: -1L
+        }.getOrDefault(-1L)
     }
 
     private fun queryDisplayName(context: Context, uri: Uri): String {
