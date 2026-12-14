@@ -165,6 +165,17 @@ class ExampleUnitTest {
 
         assertTrue(com.example.update.ChangelogData.releases.isNotEmpty())
         assertTrue(com.example.update.ChangelogData.releases.first().changes.size >= 3)
+
+        val pickedAsset = GitHubUpdateChecker.selectNewestApkAsset(
+            listOf(
+                GitHubUpdateChecker.ApkAssetCandidate("app-debug.apk", "https://example.com/old.apk", 1_000L, 10L),
+                GitHubUpdateChecker.ApkAssetCandidate("checksums.txt", "https://example.com/sums.txt", 9_000L, 99L),
+                GitHubUpdateChecker.ApkAssetCandidate("ether-p2p-v1.3.18.apk", "https://example.com/new.apk", 2_000L, 20L)
+            )
+        )
+        assertNotNull(pickedAsset)
+        assertEquals("ether-p2p-v1.3.18.apk", pickedAsset!!.name)
+        assertEquals(20L, pickedAsset.assetId)
     }
 
     @Test

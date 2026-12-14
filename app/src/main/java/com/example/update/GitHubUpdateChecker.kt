@@ -3,12 +3,14 @@ package com.example.update
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.core.content.pm.PackageInfoCompat
 import com.example.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -21,7 +23,8 @@ data class GitHubReleaseInfo(
     val releaseHtmlUrl: String,
     val buildNumber: Int?,
     val updatedAtMs: Long,
-    val assetId: Long
+    val assetId: Long,
+    val apkAssetName: String = ""
 ) {
     val displayVersion: String
         get() {
@@ -157,39 +160,41 @@ object GitHubUpdateChecker {
             if (releaseObj.optBoolean("draft", false)) continue
 
             val assets = releaseObj.optJSONArray("assets") ?: continue
-            var apkUrl = ""
-            var assetUpdatedMs = 0L
-            var assetId = 0L
+            val apkCandidates = mutableListOf<ApkAssetCandidate>()
 
             for (j in 0 until assets.length()) {
                 val asset = assets.optJSONObject(j) ?: continue
                 val assetName = asset.optString("name")
-                if (assetName.endsWith(".apk", ignoreCase = true)) {
-                    apkUrl = asset.optString("browser_download_url")
-                    assetUpdatedMs = parseIso8601Millis(asset.optString("updated_at"))
+                if (!assetName.endsWith(".apk", ignoreCase = true)) continue
+                val candidateUrl = asset.optString("browser_download_url")
+                if (candidateUrl.isBlank()) continue
+                apkCandidates += ApkAssetCandidate(
+                    name = assetName,
+                    downloadUrl = candidateUrl,
+                    updatedAtMs = parseIso8601Millis(asset.optString("updated_at")),
                     assetId = asset.optLong("id", 0L)
-                    break
-                }
+                )
             }
-            if (apkUrl.isBlank()) continue
+            val bestAsset = selectNewestApkAsset(apkCandidates) ?: continue
 
             val tagName = releaseObj.optString("tag_name")
             val title = releaseObj.optString("name")
             val body = releaseObj.optString("body")
             val htmlUrl = releaseObj.optString("html_url")
             val publishedMs = parseIso8601Millis(releaseObj.optString("published_at"))
-            val updatedAtMs = if (assetUpdatedMs > 0L) assetUpdatedMs else publishedMs
+            val updatedAtMs = if (bestAsset.updatedAtMs > 0L) bestAsset.updatedAtMs else publishedMs
             val buildNumber = extractBuildNumber(title) ?: extractBuildNumber(body)
 
             candidates += GitHubReleaseInfo(
                 tagName = tagName,
                 releaseTitle = title,
                 releaseNotes = body,
-                apkDownloadUrl = apkUrl,
+                apkDownloadUrl = bestAsset.downloadUrl,
                 releaseHtmlUrl = htmlUrl,
                 buildNumber = buildNumber,
                 updatedAtMs = updatedAtMs,
-                assetId = assetId
+                assetId = bestAsset.assetId.coerceAtLeast(0L),
+                apkAssetName = bestAsset.name
             )
         }
 
@@ -197,6 +202,22 @@ object GitHubUpdateChecker {
             compareBy<GitHubReleaseInfo> { it.buildNumber ?: -1 }
                 .thenBy { it.updatedAtMs }
         )
+    }
+
+    internal data class ApkAssetCandidate(
+        val name: String,
+        val downloadUrl: String,
+        val updatedAtMs: Long,
+        val assetId: Long
+    )
+
+    internal fun selectNewestApkAsset(assets: List<ApkAssetCandidate>): ApkAssetCandidate? {
+        return assets
+            .filter { it.name.endsWith(".apk", ignoreCase = true) && it.downloadUrl.isNotBlank() }
+            .maxWithOrNull(
+                compareBy<ApkAssetCandidate> { it.updatedAtMs }
+                    .thenBy { it.assetId }
+            )
     }
 
     private val SEMVER_REGEX = Regex("""\bv?(\d+\.\d+\.\d+)\b""", RegexOption.IGNORE_CASE)
@@ -265,16 +286,48 @@ object GitHubUpdateChecker {
 
     private fun getInstalledUpdateTimeMs(context: Context): Long {
         return runCatching {
-            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageInfo(
-                    context.packageName,
-                    PackageManager.PackageInfoFlags.of(0)
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(context.packageName, 0)
-            }
+            val info = getPackageInfoCompat(context, 0)
             info.lastUpdateTime
         }.getOrDefault(0L)
     }
+
+    fun getInstalledVersionCode(context: Context): Long {
+        return runCatching {
+            PackageInfoCompat.getLongVersionCode(getPackageInfoCompat(context, 0))
+        }.getOrDefault(BuildConfig.VERSION_CODE.toLong())
+    }
+
+    fun getInstalledSigningCertShortHex(context: Context): String {
+        return runCatching {
+            val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = getPackageInfoCompat(context, PackageManager.GET_SIGNING_CERTIFICATES)
+                val signingInfo = info.signingInfo ?: return@runCatching ""
+                val signers = if (signingInfo.hasMultipleSigners()) {
+                    signingInfo.apkContentsSigners
+                } else {
+                    signingInfo.signingCertificateHistory
+                }
+                signers?.firstOrNull()?.toByteArray()
+            } else {
+                @Suppress("DEPRECATION")
+                val info = getPackageInfoCompat(context, PackageManager.GET_SIGNATURES)
+                @Suppress("DEPRECATION")
+                info.signatures?.firstOrNull()?.toByteArray()
+            } ?: return@runCatching ""
+
+            val digest = MessageDigest.getInstance("SHA-256").digest(certBytes)
+            digest.take(4).joinToString("") { "%02X".format(it) }
+        }.getOrDefault("")
+    }
+
+    private fun getPackageInfoCompat(context: Context, flags: Int) =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.PackageInfoFlags.of(flags.toLong())
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, flags)
+        }
 }

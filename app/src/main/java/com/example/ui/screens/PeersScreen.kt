@@ -89,6 +89,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -101,6 +102,7 @@ import com.example.model.LocalNodeInfo
 import com.example.model.PeerConnectionState
 import com.example.model.PeerNode
 import com.example.model.WifiDirectPeer
+import com.example.update.GitHubUpdateChecker
 import com.example.update.GitHubUpdateState
 import com.example.vpn.MeshVpnState
 
@@ -1524,18 +1526,26 @@ fun GitHubUpdateDialog(
     onCheckUpdates: () -> Unit,
     onDownloadUpdate: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    val installedVersionCode = remember(context) { GitHubUpdateChecker.getInstalledVersionCode(context) }
+    val signingCertShort = remember(context) { GitHubUpdateChecker.getInstalledSigningCertShortHex(context) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(text = stringResource(R.string.updates_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                val buildInfo = if (updateState.currentBuildNumber > 0) {
-                    "Текущая версия: ${updateState.currentVersionName} · Сборка #${updateState.currentBuildNumber}"
-                } else {
-                    "Текущая версия: ${updateState.currentVersionName}"
+                val buildParts = buildList {
+                    add("Текущая версия: v${updateState.currentVersionName} (код $installedVersionCode)")
+                    if (updateState.currentBuildNumber > 0) {
+                        add("Сборка #${updateState.currentBuildNumber}")
+                    }
+                    if (signingCertShort.isNotBlank()) {
+                        add("Подпись $signingCertShort")
+                    }
                 }
                 Text(
-                    text = buildInfo,
+                    text = buildParts.joinToString(" · "),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1568,6 +1578,13 @@ fun GitHubUpdateDialog(
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
+                                if (updateState.availableUpdate.apkAssetName.isNotBlank()) {
+                                    Text(
+                                        text = "Файл: ${updateState.availableUpdate.apkAssetName}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                    )
+                                }
                                 if (updateState.availableUpdate.releaseNotes.isNotBlank()) {
                                     Text(
                                         text = updateState.availableUpdate.releaseNotes,

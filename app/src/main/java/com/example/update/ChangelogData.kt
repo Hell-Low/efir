@@ -10,9 +10,19 @@ data class ChangelogRelease(
 object ChangelogData {
     val releases: List<ChangelogRelease> = listOf(
         ChangelogRelease(
+            version = "v1.3.3",
+            title = "Надёжные обновления APK поверх старой версии",
+            dateLabel = "Актуальная",
+            changes = listOf(
+                "Уникальные имена файлов релизных APK (ether-p2p-vX.Y.Z.apk) с очисткой устаревших вложений — исключён конфликт кэша загрузок.",
+                "Усилена проверка постоянной подписи APK (apksigner) в GitHub Actions и выровнена схема versionCode.",
+                "В окне обновлений отображаются установленный код версии и отпечаток подписи для быстрой проверки совместимости."
+            )
+        ),
+        ChangelogRelease(
             version = "v1.3.2",
             title = "Автопоиск LAN-игр через Mesh-VPN",
-            dateLabel = "Актуальная",
+            dateLabel = "Предыдущая",
             changes = listOf(
                 "Маршрутизация широковещательных (255.255.255.255) и мультикаст (224.0.0.0/4) пакетов в Mesh-VPN с безопасным фоллбэком.",
                 "Шифрованная ретрансляция LAN-объявлений по меш-сети с защитой от петель (TTL + дедупликация).",
