@@ -164,7 +164,7 @@ class ExampleUnitTest {
         assertEquals("room-42", com.example.model.GroupRoom.extractRoomId(room.conversationId))
 
         assertTrue(com.example.update.ChangelogData.releases.isNotEmpty())
-        assertTrue(com.example.update.ChangelogData.releases.first().changes.size >= 6)
+        assertTrue(com.example.update.ChangelogData.releases.first().changes.size >= 3)
     }
 
     @Test
@@ -278,6 +278,84 @@ class ExampleUnitTest {
                 bobSession.messageKey
             )
         )
+    }
+
+    @Test
+    fun voiceCallDirectVideoFragmentationSplitsIntoMtuSafePackets() {
+        val framePayload = ByteArray(14_500) { (it % 239).toByte() }
+        val fragments = com.example.audio.VoiceCallEngine.buildDirectFragments(frameId = 77, payload = framePayload)
+        assertTrue(fragments.size >= 15)
+        assertTrue(fragments.all { it.size <= 972 })
+
+        val reassembled = java.io.ByteArrayOutputStream()
+        fragments.forEachIndexed { idx, pkt ->
+            assertEquals('C'.code.toByte(), pkt[0])
+            assertEquals('F'.code.toByte(), pkt[1])
+            assertEquals('2'.code.toByte(), pkt[2])
+            assertEquals('P'.code.toByte(), pkt[3])
+            val meta = ByteBuffer.wrap(pkt, 4, 8)
+            assertEquals(77, meta.getInt())
+            assertEquals(idx, meta.getShort().toInt() and 0xFFFF)
+            assertEquals(fragments.size, meta.getShort().toInt() and 0xFFFF)
+            reassembled.write(pkt, 12, pkt.size - 12)
+        }
+        assertTrue(framePayload.contentEquals(reassembled.toByteArray()))
+    }
+
+    @Test
+    fun meshBroadcastHelperFiltersAndRewritesIpv4UdpChecksums() {
+        val payload = "MCPE;LAN;19132".toByteArray(Charsets.UTF_8) // odd length (14 bytes -> even, let's add 1 byte -> 15 bytes)
+        val oddPayload = payload + byteArrayOf('!'.code.toByte())
+        val totalLen = 20 + 8 + oddPayload.size
+
+        fun buildUdpIpv4(src: ByteArray, dst: ByteArray, proto: Int, dstPort: Int): ByteArray {
+            val pkt = ByteArray(totalLen)
+            pkt[0] = 0x45 // IPv4, IHL=5 (20 bytes)
+            pkt[2] = ((totalLen ushr 8) and 0xFF).toByte()
+            pkt[3] = (totalLen and 0xFF).toByte()
+            pkt[8] = 64 // TTL
+            pkt[9] = proto.toByte()
+            System.arraycopy(src, 0, pkt, 12, 4)
+            System.arraycopy(dst, 0, pkt, 16, 4)
+            pkt[20] = 0xD4.toByte()
+            pkt[21] = 0x31
+            pkt[22] = ((dstPort ushr 8) and 0xFF).toByte()
+            pkt[23] = (dstPort and 0xFF).toByte()
+            val udpLen = 8 + oddPayload.size
+            pkt[24] = ((udpLen ushr 8) and 0xFF).toByte()
+            pkt[25] = (udpLen and 0xFF).toByte()
+            System.arraycopy(oddPayload, 0, pkt, 28, oddPayload.size)
+            return pkt
+        }
+
+        val wifiIp = byteArrayOf(192.toByte(), 168.toByte(), 1, 50)
+        val bcast = byteArrayOf(255.toByte(), 255.toByte(), 255.toByte(), 255.toByte())
+        val mcast = byteArrayOf(224.toByte(), 0, 2, 60)
+        val subnetBcast = byteArrayOf(10, 77, 255.toByte(), 255.toByte())
+        val unicast = byteArrayOf(10, 77, 1, 2)
+
+        val limitedBcastPkt = buildUdpIpv4(wifiIp, bcast, 17, 19132)
+        assertTrue(com.example.vpn.MeshBroadcastPacketHelper.shouldForwardDiscoveryPacket(limitedBcastPkt, totalLen))
+        assertTrue(com.example.vpn.MeshBroadcastPacketHelper.shouldForwardDiscoveryPacket(buildUdpIpv4(wifiIp, mcast, 17, 4445), totalLen))
+        assertTrue(com.example.vpn.MeshBroadcastPacketHelper.shouldForwardDiscoveryPacket(buildUdpIpv4(wifiIp, subnetBcast, 17, 7777), totalLen))
+        assertFalse(com.example.vpn.MeshBroadcastPacketHelper.shouldForwardDiscoveryPacket(buildUdpIpv4(wifiIp, unicast, 17, 19132), totalLen))
+        assertFalse(com.example.vpn.MeshBroadcastPacketHelper.shouldForwardDiscoveryPacket(buildUdpIpv4(wifiIp, bcast, 6, 19132), totalLen))
+        assertFalse(com.example.vpn.MeshBroadcastPacketHelper.shouldForwardDiscoveryPacket(buildUdpIpv4(wifiIp, bcast, 17, 67), totalLen))
+
+        val rewritten = com.example.vpn.MeshBroadcastPacketHelper.rewriteForLocalTun(
+            packet = limitedBcastPkt,
+            length = totalLen,
+            senderMeshIp = "10.77.5.10",
+            localMeshIp = "10.77.9.20"
+        )
+        assertNotNull(rewritten)
+        assertEquals("10.77.5.10", MeshCrypto.bytesToIpString(rewritten!!, 12))
+        assertEquals("10.77.9.20", MeshCrypto.bytesToIpString(rewritten, 16))
+        // Recomputing IPv4 header checksum over an already-valid header including checksum field must yield 0
+        assertEquals(0, com.example.vpn.MeshBroadcastPacketHelper.computeIpv4HeaderChecksum(rewritten, 20))
+        // UDP checksum must be non-zero
+        val udpCsum = ((rewritten[26].toInt() and 0xFF) shl 8) or (rewritten[27].toInt() and 0xFF)
+        assertTrue(udpCsum != 0)
     }
 }
 

@@ -21,26 +21,35 @@ class EtherMeshVpnService : VpnService() {
     }
 
     private fun startMeshVpn(meshIp: String) {
-        runCatching {
-            val pfd = Builder()
+        val pfd = establishTun(meshIp, includeDiscoveryRoutes = true)
+            ?: establishTun(meshIp, includeDiscoveryRoutes = false)
+
+        if (pfd != null) {
+            MeshTunnelEngine.attachVpnInterface(this, pfd)
+            Log.i(TAG, "Mesh-VPN TUN established at $meshIp/16")
+        } else {
+            Log.w(TAG, "Failed to establish TUN interface (null pfd)")
+            stopSelf()
+        }
+    }
+
+    private fun establishTun(meshIp: String, includeDiscoveryRoutes: Boolean): android.os.ParcelFileDescriptor? {
+        return runCatching {
+            val builder = Builder()
                 .setSession("Эфир Mesh-VPN")
                 .addAddress(meshIp, 16)
                 .addRoute("10.77.0.0", 16)
                 .setMtu(1380)
                 .allowBypass()
-                .establish()
 
-            if (pfd != null) {
-                MeshTunnelEngine.attachVpnInterface(this, pfd)
-                Log.i(TAG, "Mesh-VPN TUN established at $meshIp/16")
-            } else {
-                Log.w(TAG, "Failed to establish TUN interface (null pfd)")
-                stopSelf()
+            if (includeDiscoveryRoutes) {
+                runCatching { builder.addRoute("255.255.255.255", 32) }
+                runCatching { builder.addRoute("224.0.0.0", 4) }
             }
+            builder.establish()
         }.onFailure { error ->
-            Log.e(TAG, "Error establishing Mesh-VPN", error)
-            stopSelf()
-        }
+            Log.w(TAG, "establishTun(discovery=$includeDiscoveryRoutes) failed: ${error.message}")
+        }.getOrNull()
     }
 
     private fun stopMeshVpn() {

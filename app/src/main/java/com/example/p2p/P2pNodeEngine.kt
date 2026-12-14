@@ -218,6 +218,9 @@ class P2pNodeEngine(context: Context) {
                         handleMeshTunnelPeerSeen(meshPeer)
                     }
                 )
+                MeshTunnelEngine.setCallMediaListener { senderId, mediaBytes ->
+                    voiceCallEngine.handleTunnelMediaPacket(senderId, mediaBytes)
+                }
 
                 discoveryManager.start(
                     nodeId = nodeId,
@@ -715,11 +718,12 @@ class P2pNodeEngine(context: Context) {
             isSpeakerOn = incoming.isVideoCall,
             isE2eeEncrypted = callKey != null
         )
-        voiceCallEngine.startAudioSession(
-            remoteHost = audioHost,
+        startCallMediaSession(
+            peerId = incoming.peerId,
+            audioHost = audioHost,
             remoteUdpPort = incoming.remoteUdpPort,
-            speakerDefault = incoming.isVideoCall,
-            sessionCallKey = callKey
+            isVideo = incoming.isVideoCall,
+            callKey = callKey
         )
 
         scope.launch {
@@ -865,6 +869,8 @@ class P2pNodeEngine(context: Context) {
     private fun wrapWithE2eeIfReady(peerId: String, packet: P2pPacket): P2pPacket {
         val shouldEncrypt = packet !is P2pPacket.Hello &&
             packet !is P2pPacket.KeyExchange &&
+            packet !is P2pPacket.CallInvite &&
+            packet !is P2pPacket.CallAccept &&
             packet !is P2pPacket.MeshGossip &&
             packet !is P2pPacket.MeshRelay &&
             packet !is P2pPacket.EncryptedEnvelope
@@ -966,9 +972,9 @@ class P2pNodeEngine(context: Context) {
                     is P2pPacket.KeyExchange -> {
                         if (packet.nodeId.isNotBlank() && packet.nodeId != nodeId) {
                             resolvedPeerId = resolvedPeerId ?: packet.nodeId
-                            val hadKey = e2eeManager.hasSessionKey(packet.nodeId)
+                            val prevKey = e2eeManager.getSession(packet.nodeId)?.peerPublicKeyB64
                             registerPeerE2eeKey(packet.nodeId, packet.ecdhPubKey)
-                            if (!hadKey) {
+                            if (prevKey != packet.ecdhPubKey) {
                                 session.send(P2pPacket.KeyExchange(nodeId, e2eeManager.localPublicKeyB64))
                             }
                         }
@@ -1046,9 +1052,9 @@ class P2pNodeEngine(context: Context) {
         when (packet) {
             is P2pPacket.KeyExchange -> {
                 if (packet.nodeId.isNotBlank() && packet.nodeId != nodeId) {
-                    val hadKey = e2eeManager.hasSessionKey(senderPeerId)
+                    val prevKey = e2eeManager.getSession(senderPeerId)?.peerPublicKeyB64
                     registerPeerE2eeKey(senderPeerId, packet.ecdhPubKey)
-                    if (!hadKey) {
+                    if (prevKey != packet.ecdhPubKey) {
                         reply(P2pPacket.KeyExchange(nodeId, e2eeManager.localPublicKeyB64))
                     }
                 }
@@ -1238,11 +1244,12 @@ class P2pNodeEngine(context: Context) {
                         isSpeakerOn = isVideo,
                         isE2eeEncrypted = callKey != null
                     )
-                    voiceCallEngine.startAudioSession(
-                        remoteHost = audioHost,
+                    startCallMediaSession(
+                        peerId = outgoing.peerId,
+                        audioHost = audioHost,
                         remoteUdpPort = packet.udpPort,
-                        speakerDefault = isVideo,
-                        sessionCallKey = callKey
+                        isVideo = isVideo,
+                        callKey = callKey
                     )
                 }
             }
@@ -1277,14 +1284,43 @@ class P2pNodeEngine(context: Context) {
         }
     }
 
+    private fun startCallMediaSession(
+        peerId: String,
+        audioHost: String,
+        remoteUdpPort: Int,
+        isVideo: Boolean,
+        callKey: javax.crypto.SecretKey?
+    ) {
+        val peer = _peers.value.firstOrNull { it.id == peerId }
+        val hasDirectLan = isPrivateLanIp(audioHost) && peer?.viaNodeId == null
+        val preferTunnel = peer?.viaNodeId != null ||
+            audioHost.isBlank() ||
+            (MeshTunnelEngine.hasPeer(peerId) && !hasDirectLan)
+
+        voiceCallEngine.startAudioSession(
+            remotePeerId = peerId,
+            remoteHost = audioHost,
+            remoteUdpPort = remoteUdpPort,
+            speakerDefault = isVideo,
+            sessionCallKey = callKey,
+            preferTunnel = preferTunnel,
+            tunnelSendFn = { mediaBytes -> MeshTunnelEngine.sendCallMedia(peerId, mediaBytes) }
+        )
+    }
+
     private fun resolveAudioTargetHost(peerId: String, fallbackHost: String): String {
         val peer = _peers.value.firstOrNull { it.id == peerId }
-        val vpnActive = meshVpnState.value.isVpnTunnelActive
-        return if (vpnActive && peer != null && peer.meshIp.isNotBlank() && (peer.viaNodeId != null || fallbackHost.isBlank())) {
-            peer.meshIp
-        } else {
-            fallbackHost
-        }
+        if (peer?.viaNodeId != null) return ""
+        val candidate = peer?.host?.takeIf { it.isNotBlank() && !it.startsWith("10.77.") }
+            ?: fallbackHost.takeIf { it.isNotBlank() && !it.startsWith("10.77.") }
+        return candidate.orEmpty()
+    }
+
+    private fun isPrivateLanIp(host: String): Boolean {
+        if (host.isBlank()) return false
+        return host.startsWith("192.168.") ||
+            host.startsWith("10.") && !host.startsWith("10.77.") ||
+            Regex("^172\\.(1[6-9]|2\\d|3[01])\\.").containsMatchIn(host)
     }
 
     private fun broadcastMeshGossip() {

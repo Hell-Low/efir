@@ -175,7 +175,8 @@ fun CallOverlay(
 
     val primaryColor = MaterialTheme.colorScheme.primary
     val secondaryColor = MaterialTheme.colorScheme.secondary
-    val showVideoSurface = callState is CallState.Connected && isVideoCall
+    val showVideoSurface = callState is CallState.Connected &&
+        (isVideoCall || isCameraOn || remoteVideoFrame != null)
 
     Surface(
         color = if (showVideoSurface) Color.Black else MaterialTheme.colorScheme.background,
@@ -540,7 +541,10 @@ private fun LocalCameraPipPreview(
 
     AndroidView(
         factory = { ctx ->
-            val previewView = PreviewView(ctx)
+            val previewView = PreviewView(ctx).apply {
+                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                scaleType = PreviewView.ScaleType.FILL_CENTER
+            }
             val providerFuture = ProcessCameraProvider.getInstance(ctx)
             providerFuture.addListener({
                 if (sessionHolder.disposed) return@addListener
@@ -554,6 +558,7 @@ private fun LocalCameraPipPreview(
                     @Suppress("DEPRECATION")
                     val analysis = ImageAnalysis.Builder()
                         .setTargetResolution(Size(320, 240))
+                        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
 
@@ -562,7 +567,7 @@ private fun LocalCameraPipPreview(
                         try {
                             if (sessionHolder.disposed) return@setAnalyzer
                             val now = SystemClock.elapsedRealtime()
-                            if (now - lastSentAt < 95L) return@setAnalyzer
+                            if (now - lastSentAt < 110L) return@setAnalyzer
                             lastSentAt = now
 
                             val rawBitmap = imageProxy.toBitmap()
@@ -589,20 +594,20 @@ private fun LocalCameraPipPreview(
                             if (scaled !== rotated) rotated.recycle()
 
                             val baos = ByteArrayOutputStream()
-                            scaled.compress(Bitmap.CompressFormat.JPEG, 46, baos)
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 40, baos)
                             var bytes = baos.toByteArray()
-                            if (bytes.size > 46_000) {
+                            if (bytes.size > 18_000) {
                                 baos.reset()
-                                scaled.compress(Bitmap.CompressFormat.JPEG, 30, baos)
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 25, baos)
                                 bytes = baos.toByteArray()
                             }
                             scaled.recycle()
 
-                            if (bytes.size in 65..48_000) {
+                            if (bytes.size in 65..40_000) {
                                 onSendVideoFrame(bytes)
                             }
-                        } catch (_: Throwable) {
-                            // Ignore transient frame failure
+                        } catch (t: Throwable) {
+                            android.util.Log.w("CallOverlay", "Video frame analyze error: ${t.message}")
                         } finally {
                             imageProxy.close()
                         }
@@ -615,6 +620,8 @@ private fun LocalCameraPipPreview(
                         CameraSelector.DEFAULT_BACK_CAMERA
                     }
                     provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+                }.onFailure { err ->
+                    android.util.Log.e("CallOverlay", "CameraX bind failed: ${err.message}", err)
                 }
             }, ContextCompat.getMainExecutor(ctx))
             previewView
