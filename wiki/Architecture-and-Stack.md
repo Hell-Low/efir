@@ -55,16 +55,14 @@ app/src/main/java/com/example/
 ## Сборка и автообновления (CI/CD)
 
 ### Автосборка APK на GitHub Actions
-Workflow [`.github/workflows/build-apk.yml`](../.github/workflows/build-apk.yml) при каждом пуше:
+Workflow [`.github/workflows/build-apk.yml`](../.github/workflows/build-apk.yml) при каждом пуше (без настройки секретов):
 1. Настраивает **JDK 21** и **Gradle 9.3.1**.
-2. Подключает ключ подписи:
-   - Если в **GitHub Secrets** заданы `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD` и `RELEASE_KEY_PASSWORD`, декодирует приватный `my-upload-key.jks` (алиас `upload`) и собирает **Release APK** (`:app:assembleRelease`).
-   - Иначе использует постоянный ключ из `debug.keystore.base64` -> `debug.keystore` и собирает **Debug APK** (`:app:assembleDebug`).
+2. Восстанавливает единый постоянный ключ подписи из `debug.keystore.base64` -> `debug.keystore` (`C1F8DD1C`).
 3. Передаёт параметры сборки:
    - `-PetherGithubRepo=${{ github.repository }}`
    - `-PetherBuildNumber=${{ github.run_number }}`
    - Версия формируется автоматически как `1.3.<run_number>` (`versionCode = 1000 + run_number`).
-4. Проверяет отпечаток подписи через `apksigner`, удаляет старые `.apk` вложения и публикует файл `ether-p2p-v1.3.<run_number>.apk` (или `-release.apk`) в GitHub Release с тегом `latest-apk`.
+4. Проверяет отпечаток подписи через `apksigner`, удаляет старые `.apk` вложения и публикует файл `ether-p2p-v1.3.<run_number>.apk` в GitHub Release с тегом `latest-apk`.
 
 ### Локальные команды разработки
 ```bash
