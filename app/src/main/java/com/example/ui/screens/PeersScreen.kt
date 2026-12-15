@@ -1212,40 +1212,61 @@ private fun PeerCard(
                 .padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(statusColor.copy(alpha = 0.16f))
-                    .border(1.5.dp, statusColor, CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = peer.displayName.take(2).uppercase(),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = statusColor
+            Box(modifier = Modifier.size(50.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(statusColor.copy(alpha = 0.16f))
+                        .border(1.5.dp, statusColor, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = peer.displayName.take(2).uppercase(),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = statusColor
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .size(13.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(2.dp)
+                        .clip(CircleShape)
+                        .background(statusColor)
                 )
             }
 
             Spacer(modifier = Modifier.width(12.dp))
 
             Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Text(
                         text = peer.displayName,
                         style = MaterialTheme.typography.titleMedium,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (peer.isE2eeActive) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = stringResource(R.string.e2ee_badge_label),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
                     AnimatedVisibility(visible = peer.unreadCount > 0) {
-                        Row {
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Badge(containerColor = MaterialTheme.colorScheme.primary) {
-                                Text(
-                                    text = peer.unreadCount.toString(),
-                                    color = MaterialTheme.colorScheme.onPrimary
-                                )
-                            }
+                        Badge(containerColor = MaterialTheme.colorScheme.primary) {
+                            Text(
+                                text = peer.unreadCount.toString(),
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
                         }
                     }
                 }

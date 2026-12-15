@@ -758,6 +758,11 @@ fun EtherApp(
                         runWithVideoCallPermissions {
                             viewModel.startVoiceCall(peerId, isVideo = true)
                         }
+                    },
+                    onShowMessage = { message ->
+                        uiScope.launch {
+                            snackbarHostState.showSnackbar(message)
+                        }
                     }
                 )
             }

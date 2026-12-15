@@ -26,11 +26,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NewReleases
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -48,7 +51,9 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -59,6 +64,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,7 +85,7 @@ import com.example.model.PeerConnectionState
 import com.example.model.PeerNode
 import com.example.update.GitHubUpdateState
 
-private data class ChatThreadItem(
+internal data class ChatThreadItem(
     val conversationId: String,
     val displayName: String,
     val isGroup: Boolean,
@@ -87,8 +93,21 @@ private data class ChatThreadItem(
     val connectionState: PeerConnectionState,
     val isTyping: Boolean,
     val unreadCount: Int,
-    val lastMessage: ChatMessage?
+    val lastMessage: ChatMessage?,
+    val isE2eeActive: Boolean = false,
+    val pingMs: Long? = null,
+    val hops: Int = 1
 )
+
+internal fun filterChatThreads(threads: List<ChatThreadItem>, query: String): List<ChatThreadItem> {
+    val needle = query.trim().lowercase()
+    if (needle.isEmpty()) return threads
+    return threads.filter { thread ->
+        thread.displayName.lowercase().contains(needle) ||
+            thread.lastMessage?.text?.lowercase()?.contains(needle) == true ||
+            thread.lastMessage?.mediaFileName?.lowercase()?.contains(needle) == true
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -109,6 +128,7 @@ fun ChatsTabScreen(
     contentPadding: PaddingValues = PaddingValues(0.dp)
 ) {
     var showCreateGroupDialog by remember { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
 
     val threads = remember(peers, groups, messagesByPeer) {
         val peerMap = peers.associateBy { it.id }
@@ -127,7 +147,10 @@ fun ChatsTabScreen(
                     connectionState = PeerConnectionState.CONNECTED,
                     isTyping = false,
                     unreadCount = grp?.unreadCount ?: 0,
-                    lastMessage = msgs.lastOrNull()
+                    lastMessage = msgs.lastOrNull(),
+                    isE2eeActive = false,
+                    pingMs = null,
+                    hops = 1
                 )
             } else {
                 val peer = peerMap[convId]
@@ -140,7 +163,10 @@ fun ChatsTabScreen(
                     connectionState = peer?.connectionState ?: PeerConnectionState.OFFLINE,
                     isTyping = peer?.isTyping == true,
                     unreadCount = peer?.unreadCount ?: 0,
-                    lastMessage = msgs.lastOrNull()
+                    lastMessage = msgs.lastOrNull(),
+                    isE2eeActive = peer?.isE2eeActive == true,
+                    pingMs = peer?.pingMs,
+                    hops = peer?.hops ?: 1
                 )
             }
         }.sortedWith(
@@ -149,6 +175,10 @@ fun ChatsTabScreen(
                 .thenByDescending { it.connectionState == PeerConnectionState.CONNECTED }
                 .thenBy { it.displayName.lowercase() }
         )
+    }
+
+    val filteredThreads = remember(threads, searchQuery) {
+        filterChatThreads(threads, searchQuery)
     }
 
     Scaffold(
@@ -252,12 +282,32 @@ fun ChatsTabScreen(
                         )
                     }
                 } else {
-                    items(threads, key = { it.conversationId }) { thread ->
-                        ChatThreadCard(
-                            thread = thread,
-                            onOpenChat = { onOpenChat(thread.conversationId) },
-                            onStartCall = { onStartCall(thread.conversationId) }
-                        )
+                    item(key = "chats_summary_and_search") {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            ChatsSummaryStrip(
+                                onlineCount = peers.count { it.connectionState == PeerConnectionState.CONNECTED },
+                                groupCount = groups.size,
+                                unreadTotal = threads.sumOf { it.unreadCount }
+                            )
+                            ChatsSearchBar(
+                                query = searchQuery,
+                                onQueryChange = { searchQuery = it }
+                            )
+                        }
+                    }
+
+                    if (filteredThreads.isEmpty()) {
+                        item(key = "empty_search_chats") {
+                            EmptySearchCard(onReset = { searchQuery = "" })
+                        }
+                    } else {
+                        items(filteredThreads, key = { it.conversationId }) { thread ->
+                            ChatThreadCard(
+                                thread = thread,
+                                onOpenChat = { onOpenChat(thread.conversationId) },
+                                onStartCall = { onStartCall(thread.conversationId) }
+                            )
+                        }
                     }
                 }
             }
@@ -311,26 +361,40 @@ private fun ChatThreadCard(
                 .padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(statusColor.copy(alpha = 0.16f))
-                    .border(1.5.dp, statusColor, CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                if (thread.isGroup) {
-                    Icon(
-                        imageVector = Icons.Default.Group,
-                        contentDescription = null,
-                        tint = statusColor,
-                        modifier = Modifier.size(24.dp)
-                    )
-                } else {
-                    Text(
-                        text = thread.displayName.take(2).uppercase(),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = statusColor
+            Box(modifier = Modifier.size(50.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(statusColor.copy(alpha = 0.16f))
+                        .border(1.5.dp, statusColor, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (thread.isGroup) {
+                        Icon(
+                            imageVector = Icons.Default.Group,
+                            contentDescription = null,
+                            tint = statusColor,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    } else {
+                        Text(
+                            text = thread.displayName.take(2).uppercase(),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = statusColor
+                        )
+                    }
+                }
+                if (!thread.isGroup) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(13.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surface)
+                            .padding(2.dp)
+                            .clip(CircleShape)
+                            .background(statusColor)
                     )
                 }
             }
@@ -343,20 +407,58 @@ private fun ChatThreadCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = thread.displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (thread.lastMessage != null) {
-                        Spacer(modifier = Modifier.width(8.dp))
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Text(
-                            text = formatTimeHHmm(thread.lastMessage.timestamp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = thread.displayName,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
+                        if (thread.isE2eeActive) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = stringResource(R.string.e2ee_badge_label),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (!thread.isGroup && thread.connectionState == PeerConnectionState.CONNECTED) {
+                            val linkTag = when {
+                                thread.hops > 1 -> "${thread.hops}х"
+                                thread.pingMs != null -> "${thread.pingMs} мс"
+                                else -> null
+                            }
+                            if (linkTag != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                                ) {
+                                    Text(
+                                        text = linkTag,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (thread.lastMessage != null) {
+                            Text(
+                                text = formatTimeHHmm(thread.lastMessage.timestamp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
@@ -625,6 +727,178 @@ private fun EmptyChatsCard(
 }
 
 @Composable
+private fun ChatsSummaryStrip(
+    onlineCount: Int,
+    groupCount: Int,
+    unreadTotal: Int
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (onlineCount > 0) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+            }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (onlineCount > 0) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                )
+                Text(
+                    text = stringResource(R.string.chats_online_summary, onlineCount),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (onlineCount > 0) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+        }
+
+        if (groupCount > 0) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+            ) {
+                Text(
+                    text = stringResource(R.string.chats_groups_summary, groupCount),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        if (unreadTotal > 0) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
+            ) {
+                Text(
+                    text = stringResource(R.string.chats_unread_summary, unreadTotal),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatsSearchBar(
+    query: String,
+    onQueryChange: (String) -> Unit
+) {
+    OutlinedTextField(
+        value = query,
+        onValueChange = onQueryChange,
+        placeholder = {
+            Text(
+                text = stringResource(R.string.chats_search_hint),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        leadingIcon = {
+            Icon(
+                imageVector = Icons.Default.Search,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        },
+        trailingIcon = {
+            if (query.isNotEmpty()) {
+                IconButton(
+                    onClick = { onQueryChange("") },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("chats_search_clear")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = stringResource(R.string.chats_search_clear_cd)
+                    )
+                }
+            }
+        },
+        singleLine = true,
+        shape = RoundedCornerShape(18.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = MaterialTheme.colorScheme.surface,
+            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+            focusedBorderColor = MaterialTheme.colorScheme.primary,
+            unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("chats_search_input")
+    )
+}
+
+@Composable
+private fun EmptySearchCard(onReset: () -> Unit) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("chats_search_empty_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Search,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(30.dp)
+            )
+            Text(
+                text = stringResource(R.string.chats_search_empty_title),
+                style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = stringResource(R.string.chats_search_empty_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            FilledTonalButton(
+                onClick = onReset,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("chats_search_empty_reset")
+            ) {
+                Text(stringResource(R.string.chats_search_reset))
+            }
+        }
+    }
+}
+
+@Composable
 fun GitHubUpdateBanner(
     versionLabel: String,
     onDownload: () -> Unit,
@@ -643,9 +917,9 @@ fun GitHubUpdateBanner(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Icon(
                 imageVector = Icons.Default.SystemUpdate,
@@ -669,6 +943,18 @@ fun GitHubUpdateBanner(
                 modifier = Modifier.minimumInteractiveComponentSize()
             ) {
                 Text(stringResource(R.string.updates_download_apk))
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("dismiss_update_banner_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = stringResource(R.string.dismiss_banner_cd),
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                )
             }
         }
     }

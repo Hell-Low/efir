@@ -131,4 +131,17 @@
     <string name="e2ee_safety_title">Сквозное шифрование (E2EE)</string>
     <string name="e2ee_safety_desc">Весь обмен в этом диалоге (текст, фото, файлы и звонки) шифруется уникальными ключами ECDH P-256 + AES-256-GCM. Чтобы убедиться в отсутствии перехвата, сверьте код безопасности с собеседником:</string>
     <string name="e2ee_safety_code_label">Код безопасности</string>
+    <string name="chats_search_hint">Поиск по чатам и сообщениям…</string>
+    <string name="chats_search_clear_cd">Очистить поиск</string>
+    <string name="chats_search_empty_title">Ничего не найдено</string>
+    <string name="chats_search_empty_desc">Попробуйте другое имя собеседника или текст сообщения.</string>
+    <string name="chats_search_reset">Сбросить фильтр</string>
+    <string name="chats_online_summary">В сети: %1$d</string>
+    <string name="chats_groups_summary">Групп: %1$d</string>
+    <string name="chats_unread_summary">Непрочит.: %1$d</string>
+    <string name="dismiss_banner_cd">Скрыть уведомление</string>
+    <string name="chat_date_today">Сегодня</string>
+    <string name="chat_date_yesterday">Вчера</string>
+    <string name="message_copied_toast">Сообщение скопировано</string>
+    <string name="scroll_to_bottom_cd">К последним сообщениям</string>
 </resources>

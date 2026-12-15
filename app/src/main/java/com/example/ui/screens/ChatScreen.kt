@@ -10,10 +10,17 @@ import android.os.Build
 import android.widget.ImageView
 import android.widget.MediaController
 import android.widget.VideoView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,6 +59,7 @@ import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
@@ -73,6 +81,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -82,12 +91,14 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,9 +106,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -116,11 +129,81 @@ import com.example.model.PeerConnectionState
 import com.example.model.PeerNode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+
+internal sealed interface ChatTimelineItem {
+    val itemKey: String
+
+    data class DateHeader(
+        val dayKey: String,
+        val timestamp: Long
+    ) : ChatTimelineItem {
+        override val itemKey: String = "date_$dayKey"
+    }
+
+    data class MessageItem(
+        val message: ChatMessage
+    ) : ChatTimelineItem {
+        override val itemKey: String = message.id
+    }
+}
+
+internal fun buildChatTimelineItems(
+    messages: List<ChatMessage>,
+    timeZone: TimeZone = TimeZone.getDefault()
+): List<ChatTimelineItem> {
+    if (messages.isEmpty()) return emptyList()
+    val cal = Calendar.getInstance(timeZone)
+    var lastDayKey: String? = null
+    return buildList(messages.size + 4) {
+        for (msg in messages) {
+            cal.timeInMillis = msg.timestamp
+            val dayKey = "${cal.get(Calendar.YEAR)}-${cal.get(Calendar.DAY_OF_YEAR)}"
+            if (dayKey != lastDayKey) {
+                add(ChatTimelineItem.DateHeader(dayKey = dayKey, timestamp = msg.timestamp))
+                lastDayKey = dayKey
+            }
+            add(ChatTimelineItem.MessageItem(msg))
+        }
+    }
+}
+
+internal fun formatChatDateLabel(
+    timestamp: Long,
+    nowMs: Long = System.currentTimeMillis(),
+    todayLabel: String = "Сегодня",
+    yesterdayLabel: String = "Вчера",
+    timeZone: TimeZone = TimeZone.getDefault()
+): String {
+    val msgCal = Calendar.getInstance(timeZone).apply { timeInMillis = timestamp }
+    val nowCal = Calendar.getInstance(timeZone).apply { timeInMillis = nowMs }
+    val msgYear = msgCal.get(Calendar.YEAR)
+    val msgDay = msgCal.get(Calendar.DAY_OF_YEAR)
+    val nowYear = nowCal.get(Calendar.YEAR)
+    val nowDay = nowCal.get(Calendar.DAY_OF_YEAR)
+
+    if (msgYear == nowYear && msgDay == nowDay) return todayLabel
+
+    val yestCal = Calendar.getInstance(timeZone).apply {
+        timeInMillis = nowMs
+        add(Calendar.DAY_OF_YEAR, -1)
+    }
+    if (msgYear == yestCal.get(Calendar.YEAR) && msgDay == yestCal.get(Calendar.DAY_OF_YEAR)) {
+        return yesterdayLabel
+    }
+
+    val pattern = if (msgYear == nowYear) "d MMMM" else "d MMM yyyy"
+    return SimpleDateFormat(pattern, Locale.forLanguageTag("ru")).apply {
+        this.timeZone = timeZone
+    }.format(Date(timestamp))
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -137,14 +220,25 @@ fun ChatScreen(
     onOpenFile: (ChatMessage) -> Unit,
     onTypingChanged: (Boolean) -> Unit,
     onStartVoiceCall: () -> Unit,
-    onStartVideoCall: () -> Unit
+    onStartVideoCall: () -> Unit,
+    onShowMessage: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+    val coroutineScope = rememberCoroutineScope()
+    val copiedToastText = stringResource(R.string.message_copied_toast)
+    val todayLabel = stringResource(R.string.chat_date_today)
+    val yesterdayLabel = stringResource(R.string.chat_date_yesterday)
+
     val isGroupChat = group != null
     var draft by remember { mutableStateOf("") }
     var previewMediaMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var showSafetyDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val timelineItems = remember(messages) { buildChatTimelineItems(messages) }
+    val showScrollToBottom by remember {
+        derivedStateOf { listState.canScrollForward }
+    }
 
     val voiceRecorder = remember(context) { VoiceNoteRecorder(context) }
     var isRecordingVoice by remember { mutableStateOf(false) }
@@ -224,9 +318,9 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(timelineItems.size) {
+        if (timelineItems.isNotEmpty()) {
+            listState.animateScrollToItem(timelineItems.lastIndex)
         }
     }
 
@@ -306,13 +400,20 @@ fun ChatScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val pingSuffix = if (peer?.pingMs != null && peer.connectionState == PeerConnectionState.CONNECTED) {
+                                " · ${peer.pingMs} мс"
+                            } else {
+                                ""
+                            }
                             val subtitle = when {
                                 group != null -> stringResource(R.string.group_members_count, group.memberIds.size)
                                 peer?.isTyping == true -> stringResource(R.string.typing_indicator)
+                                peer != null && peer.hops > 1 && peer.isE2eeActive ->
+                                    "E2EE · ${stringResource(R.string.status_mesh_hops, peer.hops)}"
                                 peer?.isE2eeActive == true && peer.connectionState == PeerConnectionState.CONNECTED ->
-                                    stringResource(R.string.e2ee_active_status)
+                                    "${stringResource(R.string.e2ee_active_status)}$pingSuffix"
                                 peer?.connectionState == PeerConnectionState.CONNECTED ->
-                                    stringResource(R.string.status_connected)
+                                    "${stringResource(R.string.status_connected)}$pingSuffix"
                                 peer?.connectionState == PeerConnectionState.CONNECTING ->
                                     stringResource(R.string.status_connecting)
                                 peer != null -> stringResource(R.string.status_direct_p2p)
@@ -579,6 +680,7 @@ fun ChatScreen(
         ) {
             if (messages.isEmpty()) {
                 EmptyChatBanner(
+                    isE2eeActive = peer?.isE2eeActive == true,
                     modifier = Modifier
                         .widthIn(max = 420.dp)
                         .padding(24.dp)
@@ -592,15 +694,65 @@ fun ChatScreen(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(messages, key = { it.id }) { msg ->
-                        MessageBubble(
-                            message = msg,
-                            showSenderName = isGroupChat && !msg.isFromMe,
-                            isAudioPlaying = playingAudioId == msg.id,
-                            audioProgress = if (playingAudioId == msg.id) audioProgress else 0f,
-                            onOpenMedia = { previewMediaMessage = msg },
-                            onToggleAudio = { togglePlayVoiceMessage(msg) },
-                            onOpenFile = { onOpenFile(msg) }
+                    items(timelineItems, key = { it.itemKey }) { item ->
+                        when (item) {
+                            is ChatTimelineItem.DateHeader -> {
+                                DateSeparatorPill(
+                                    label = formatChatDateLabel(
+                                        timestamp = item.timestamp,
+                                        todayLabel = todayLabel,
+                                        yesterdayLabel = yesterdayLabel
+                                    )
+                                )
+                            }
+                            is ChatTimelineItem.MessageItem -> {
+                                val msg = item.message
+                                MessageBubble(
+                                    message = msg,
+                                    showSenderName = isGroupChat && !msg.isFromMe,
+                                    isAudioPlaying = playingAudioId == msg.id,
+                                    audioProgress = if (playingAudioId == msg.id) audioProgress else 0f,
+                                    onOpenMedia = { previewMediaMessage = msg },
+                                    onToggleAudio = { togglePlayVoiceMessage(msg) },
+                                    onOpenFile = { onOpenFile(msg) },
+                                    onLongPress = {
+                                        val copyContent = msg.text.ifBlank { msg.mediaFileName.orEmpty() }.trim()
+                                        if (copyContent.isNotEmpty()) {
+                                            clipboardManager.setText(AnnotatedString(copyContent))
+                                            onShowMessage(copiedToastText)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showScrollToBottom,
+                    enter = fadeIn() + scaleIn(),
+                    exit = fadeOut() + scaleOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = 14.dp)
+                ) {
+                    SmallFloatingActionButton(
+                        onClick = {
+                            if (timelineItems.isNotEmpty()) {
+                                coroutineScope.launch {
+                                    listState.animateScrollToItem(timelineItems.lastIndex)
+                                }
+                            }
+                        },
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        contentColor = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("chat_scroll_bottom_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = stringResource(R.string.scroll_to_bottom_cd)
                         )
                     }
                 }
@@ -675,7 +827,10 @@ fun ChatScreen(
 }
 
 @Composable
-private fun EmptyChatBanner(modifier: Modifier = Modifier) {
+private fun EmptyChatBanner(
+    isE2eeActive: Boolean,
+    modifier: Modifier = Modifier
+) {
     Card(
         shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -695,7 +850,7 @@ private fun EmptyChatBanner(modifier: Modifier = Modifier) {
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Default.LockOpen,
+                    imageVector = if (isE2eeActive) Icons.Default.Lock else Icons.Default.LockOpen,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary
                 )
@@ -707,7 +862,30 @@ private fun EmptyChatBanner(modifier: Modifier = Modifier) {
             Text(
                 text = stringResource(R.string.empty_chat_desc),
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+@Composable
+private fun DateSeparatorPill(label: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
             )
         }
     }
@@ -721,6 +899,7 @@ internal fun formatTimeHHmm(timestamp: Long): String {
     return sharedTimeFormatter.get()?.format(Date(timestamp)).orEmpty()
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(
     message: ChatMessage,
@@ -729,29 +908,37 @@ private fun MessageBubble(
     audioProgress: Float,
     onOpenMedia: () -> Unit,
     onToggleAudio: () -> Unit,
-    onOpenFile: () -> Unit
+    onOpenFile: () -> Unit,
+    onLongPress: () -> Unit
 ) {
     val formattedTime = remember(message.timestamp) {
         formatTimeHHmm(message.timestamp)
     }
+    val bubbleShape = RoundedCornerShape(
+        topStart = 18.dp,
+        topEnd = 18.dp,
+        bottomStart = if (message.isFromMe) 18.dp else 4.dp,
+        bottomEnd = if (message.isFromMe) 4.dp else 18.dp
+    )
 
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (message.isFromMe) Arrangement.End else Arrangement.Start
     ) {
         Surface(
-            shape = RoundedCornerShape(
-                topStart = 18.dp,
-                topEnd = 18.dp,
-                bottomStart = if (message.isFromMe) 18.dp else 4.dp,
-                bottomEnd = if (message.isFromMe) 4.dp else 18.dp
-            ),
+            shape = bubbleShape,
             color = if (message.isFromMe) {
                 MaterialTheme.colorScheme.primaryContainer
             } else {
                 MaterialTheme.colorScheme.surfaceVariant
             },
-            modifier = Modifier.widthIn(max = 310.dp)
+            modifier = Modifier
+                .widthIn(max = 310.dp)
+                .clip(bubbleShape)
+                .combinedClickable(
+                    onClick = {},
+                    onLongClick = onLongPress
+                )
         ) {
             Column(
                 modifier = Modifier.padding(

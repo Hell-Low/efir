@@ -368,5 +368,75 @@ class ExampleUnitTest {
         val udpCsum = ((rewritten[26].toInt() and 0xFF) shl 8) or (rewritten[27].toInt() and 0xFF)
         assertTrue(udpCsum != 0)
     }
+
+    @Test
+    fun chatThreadFilteringAndTimelineDateGroupingWork() {
+        val tz = java.util.TimeZone.getTimeZone("UTC")
+        val nowCal = java.util.Calendar.getInstance(tz).apply {
+            set(2026, java.util.Calendar.DECEMBER, 15, 14, 30, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val nowMs = nowCal.timeInMillis
+        val yesterdayMs = nowMs - 24L * 60L * 60L * 1000L
+        val olderMs = nowMs - 5L * 24L * 60L * 60L * 1000L
+
+        assertEquals("Сегодня", com.example.ui.screens.formatChatDateLabel(nowMs, nowMs, timeZone = tz))
+        assertEquals("Вчера", com.example.ui.screens.formatChatDateLabel(yesterdayMs, nowMs, timeZone = tz))
+        val olderLabel = com.example.ui.screens.formatChatDateLabel(olderMs, nowMs, timeZone = tz)
+        assertTrue(olderLabel.contains("10"))
+
+        val m1 = com.example.model.ChatMessage("m1", "p1", "p1", "Алиса", "Привет вчера", yesterdayMs, false)
+        val m2 = com.example.model.ChatMessage("m2", "p1", "me", "Я", "Ответ сегодня", nowMs - 10_000L, true)
+        val m3 = com.example.model.ChatMessage("m3", "p1", "p1", "Алиса", "И ещё фото", nowMs, false)
+
+        val timeline = com.example.ui.screens.buildChatTimelineItems(listOf(m1, m2, m3), timeZone = tz)
+        assertEquals(5, timeline.size)
+        assertTrue(timeline[0] is com.example.ui.screens.ChatTimelineItem.DateHeader)
+        assertTrue(timeline[1] is com.example.ui.screens.ChatTimelineItem.MessageItem)
+        assertTrue(timeline[2] is com.example.ui.screens.ChatTimelineItem.DateHeader)
+        assertTrue(timeline[3] is com.example.ui.screens.ChatTimelineItem.MessageItem)
+        assertTrue(timeline[4] is com.example.ui.screens.ChatTimelineItem.MessageItem)
+
+        val threads = listOf(
+            com.example.ui.screens.ChatThreadItem(
+                conversationId = "p1",
+                displayName = "Алиса",
+                isGroup = false,
+                memberCount = 2,
+                connectionState = PeerConnectionState.CONNECTED,
+                isTyping = false,
+                unreadCount = 1,
+                lastMessage = m3,
+                isE2eeActive = true,
+                pingMs = 14L
+            ),
+            com.example.ui.screens.ChatThreadItem(
+                conversationId = "group:r1",
+                displayName = "Команда Mesh",
+                isGroup = true,
+                memberCount = 4,
+                connectionState = PeerConnectionState.CONNECTED,
+                isTyping = false,
+                unreadCount = 0,
+                lastMessage = com.example.model.ChatMessage(
+                    id = "m4",
+                    peerId = "group:r1",
+                    senderId = "p2",
+                    senderName = "Боб",
+                    text = "",
+                    timestamp = nowMs,
+                    isFromMe = false,
+                    mediaType = com.example.model.MessageMediaType.FILE,
+                    mediaFileName = "plan_release.pdf"
+                )
+            )
+        )
+
+        assertEquals(2, com.example.ui.screens.filterChatThreads(threads, "").size)
+        assertEquals(listOf("p1"), com.example.ui.screens.filterChatThreads(threads, "алис").map { it.conversationId })
+        assertEquals(listOf("p1"), com.example.ui.screens.filterChatThreads(threads, "фото").map { it.conversationId })
+        assertEquals(listOf("group:r1"), com.example.ui.screens.filterChatThreads(threads, "plan_release").map { it.conversationId })
+        assertTrue(com.example.ui.screens.filterChatThreads(threads, "несуществующий").isEmpty())
+    }
 }
 
