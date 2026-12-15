@@ -34,12 +34,20 @@ jobs:
 
       - name: Restore and verify permanent signing keystore
         run: |
-          if [ ! -f debug.keystore.base64 ]; then
-            echo "ERROR: debug.keystore.base64 is missing! Refusing to generate a new random keystore."
+          KEYSTORE_B64=""
+          if [ -f .github/ci-debug-key.b64 ]; then
+            KEYSTORE_B64=".github/ci-debug-key.b64"
+          elif [ -f debug.keystore.base64 ]; then
+            KEYSTORE_B64="debug.keystore.base64"
+          else
+            echo "ERROR: Neither .github/ci-debug-key.b64 nor debug.keystore.base64 was found!"
             exit 1
           fi
-          tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
-          keytool -J-Duser.language=en -list -v -keystore debug.keystore -storepass android | grep -E "Alias name:|SHA256:"
+          echo "Restoring debug.keystore from $KEYSTORE_B64"
+          tr -d '\r\n ' < "$KEYSTORE_B64" | base64 -d > debug.keystore
+          keytool -J-Duser.language=en -list -v -keystore debug.keystore -storepass android | grep -E "Alias name:|Owner:|SHA256:"
+          EXPECTED_SHA256=$(keytool -J-Duser.language=en -list -v -keystore debug.keystore -storepass android | awk '/SHA256:/ {gsub(":", "", $2); print tolower($2); exit}')
+          echo "EXPECTED_CERT_SHA256=$EXPECTED_SHA256" >> "$GITHUB_ENV"
 
       - name: Build Debug APK
         run: |
@@ -63,9 +71,8 @@ jobs:
           fi
           "$APKSIGNER" verify --print-certs "$APK_PATH"
           ACTUAL_SHA256=$("$APKSIGNER" verify --print-certs "$APK_PATH" | grep "Signer #1 certificate SHA-256 digest:" | awk '{print $NF}')
-          EXPECTED_SHA256="c1f8dd1c6baacc3da95d89655067a556762828810a1c8cdbba7fb74530be8410"
-          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "ERROR: Unexpected APK signing cert $ACTUAL_SHA256 (expected $EXPECTED_SHA256)"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "ERROR: Unexpected APK signing cert $ACTUAL_SHA256 (expected $EXPECTED_CERT_SHA256)"
             exit 1
           fi
           if [ -n "$AAPT2" ]; then

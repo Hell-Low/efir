@@ -57,7 +57,7 @@ app/src/main/java/com/example/
 ### Автосборка APK на GitHub Actions
 Workflow [`.github/workflows/build-apk.yml`](../.github/workflows/build-apk.yml) при каждом пуше (без настройки секретов):
 1. Настраивает **JDK 21** и **Gradle 9.3.1**.
-2. Восстанавливает единый постоянный ключ подписи из `debug.keystore.base64` -> `debug.keystore` (`C1F8DD1C`).
+2. Восстанавливает единый постоянный CI-ключ подписи из `.github/ci-debug-key.b64` -> `debug.keystore` (`C3BD5436`).
 3. Передаёт параметры сборки:
    - `-PetherGithubRepo=${{ github.repository }}`
    - `-PetherBuildNumber=${{ github.run_number }}`
