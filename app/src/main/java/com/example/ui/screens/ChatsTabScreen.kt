@@ -23,16 +23,21 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NewReleases
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
@@ -99,8 +104,19 @@ internal data class ChatThreadItem(
     val lastMessage: ChatMessage?,
     val isE2eeActive: Boolean = false,
     val pingMs: Long? = null,
-    val hops: Int = 1
+    val hops: Int = 1,
+    val isPinned: Boolean = false
 )
+
+internal fun sortChatThreads(threads: List<ChatThreadItem>): List<ChatThreadItem> {
+    return threads.sortedWith(
+        compareByDescending<ChatThreadItem> { it.isPinned }
+            .thenByDescending { it.lastMessage?.timestamp ?: 0L }
+            .thenByDescending { it.isGroup }
+            .thenByDescending { it.connectionState == PeerConnectionState.CONNECTED }
+            .thenBy { it.displayName.lowercase() }
+    )
+}
 
 internal fun filterChatThreads(threads: List<ChatThreadItem>, query: String): List<ChatThreadItem> {
     val needle = query.trim().lowercase()
@@ -129,18 +145,24 @@ fun ChatsTabScreen(
     onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
     onCancelUpdateDownload: () -> Unit = {},
     onDismissUpdateBanner: () -> Unit,
+    pinnedConversations: Set<String> = emptySet(),
+    pendingOutboundCount: Int = 0,
+    onTogglePinConversation: (String) -> Unit = {},
+    onClearChat: (String) -> Unit = {},
     contentPadding: PaddingValues = PaddingValues(0.dp)
 ) {
     var showCreateGroupDialog by remember { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    var optionsThread by remember { mutableStateOf<ChatThreadItem?>(null) }
 
-    val threads = remember(peers, groups, messagesByPeer) {
+    val threads = remember(peers, groups, messagesByPeer, pinnedConversations) {
         val peerMap = peers.associateBy { it.id }
         val groupMap = groups.associateBy { it.conversationId }
         val allIds = (groups.map { it.conversationId } + peers.map { it.id } + messagesByPeer.keys).distinct()
 
-        allIds.map { convId ->
+        val rawThreads = allIds.map { convId ->
             val grp = groupMap[convId]
+            val pinned = convId in pinnedConversations
             if (grp != null || GroupRoom.isGroupConversation(convId)) {
                 val msgs = messagesByPeer[convId].orEmpty()
                 ChatThreadItem(
@@ -154,7 +176,8 @@ fun ChatsTabScreen(
                     lastMessage = msgs.lastOrNull(),
                     isE2eeActive = false,
                     pingMs = null,
-                    hops = 1
+                    hops = 1,
+                    isPinned = pinned
                 )
             } else {
                 val peer = peerMap[convId]
@@ -170,15 +193,12 @@ fun ChatsTabScreen(
                     lastMessage = msgs.lastOrNull(),
                     isE2eeActive = peer?.isE2eeActive == true,
                     pingMs = peer?.pingMs,
-                    hops = peer?.hops ?: 1
+                    hops = peer?.hops ?: 1,
+                    isPinned = pinned
                 )
             }
-        }.sortedWith(
-            compareByDescending<ChatThreadItem> { it.lastMessage?.timestamp ?: 0L }
-                .thenByDescending { it.isGroup }
-                .thenByDescending { it.connectionState == PeerConnectionState.CONNECTED }
-                .thenBy { it.displayName.lowercase() }
-        )
+        }
+        sortChatThreads(rawThreads)
     }
 
     val filteredThreads = remember(threads, searchQuery) {
@@ -294,7 +314,8 @@ fun ChatsTabScreen(
                             ChatsSummaryStrip(
                                 onlineCount = peers.count { it.connectionState == PeerConnectionState.CONNECTED },
                                 groupCount = groups.size,
-                                unreadTotal = threads.sumOf { it.unreadCount }
+                                unreadTotal = threads.sumOf { it.unreadCount },
+                                pendingOutboundCount = pendingOutboundCount
                             )
                             ChatsSearchBar(
                                 query = searchQuery,
@@ -312,13 +333,74 @@ fun ChatsTabScreen(
                             ChatThreadCard(
                                 thread = thread,
                                 onOpenChat = { onOpenChat(thread.conversationId) },
-                                onStartCall = { onStartCall(thread.conversationId) }
+                                onStartCall = { onStartCall(thread.conversationId) },
+                                onLongPress = { optionsThread = thread }
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    val selectedOptionsThread = optionsThread
+    if (selectedOptionsThread != null) {
+        AlertDialog(
+            onDismissRequest = { optionsThread = null },
+            title = { Text(selectedOptionsThread.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilledTonalButton(
+                        onClick = {
+                            onTogglePinConversation(selectedOptionsThread.conversationId)
+                            optionsThread = null
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("thread_pin_action")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PushPin,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            if (selectedOptionsThread.isPinned) stringResource(R.string.unpin_chat_action)
+                            else stringResource(R.string.pin_chat_action)
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onClearChat(selectedOptionsThread.conversationId)
+                            optionsThread = null
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("thread_clear_action")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteSweep,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.clear_chat_history_action),
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { optionsThread = null }) {
+                    Text(stringResource(R.string.cancel_action))
+                }
+            }
+        )
     }
 
     if (showCreateGroupDialog) {
@@ -333,11 +415,13 @@ fun ChatsTabScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatThreadCard(
     thread: ChatThreadItem,
     onOpenChat: () -> Unit,
-    onStartCall: () -> Unit
+    onStartCall: () -> Unit,
+    onLongPress: () -> Unit
 ) {
     val isConnected = thread.connectionState == PeerConnectionState.CONNECTED
     val statusColor = when {
@@ -353,13 +437,19 @@ private fun ChatThreadCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(
             1.dp,
-            if (isConnected || thread.isGroup) statusColor.copy(alpha = 0.4f)
-            else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+            when {
+                thread.isPinned -> MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                isConnected || thread.isGroup -> statusColor.copy(alpha = 0.4f)
+                else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+            }
         ),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(20.dp))
-            .clickable(onClick = onOpenChat)
+            .combinedClickable(
+                onClick = onOpenChat,
+                onLongClick = onLongPress
+            )
             .testTag("chat_thread_${thread.conversationId}")
     ) {
         Row(
@@ -426,6 +516,14 @@ private fun ChatThreadCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
+                        if (thread.isPinned) {
+                            Icon(
+                                imageVector = Icons.Default.PushPin,
+                                contentDescription = stringResource(R.string.pinned_chat_cd),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
                         if (thread.isE2eeActive) {
                             Icon(
                                 imageVector = Icons.Default.Lock,
@@ -737,7 +835,8 @@ private fun EmptyChatsCard(
 private fun ChatsSummaryStrip(
     onlineCount: Int,
     groupCount: Int,
-    unreadTotal: Int
+    unreadTotal: Int,
+    pendingOutboundCount: Int = 0
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -803,6 +902,31 @@ private fun ChatsSummaryStrip(
                     color = MaterialTheme.colorScheme.onTertiaryContainer,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                 )
+            }
+        }
+
+        if (pendingOutboundCount > 0) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Schedule,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = pendingOutboundCount.toString(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
             }
         }
     }

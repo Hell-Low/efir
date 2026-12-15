@@ -32,8 +32,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Devices
@@ -48,7 +50,9 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.AlertDialog
@@ -79,9 +83,12 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import android.os.SystemClock
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -137,11 +144,19 @@ fun PeersScreen(
     onCancelUpdateDownload: () -> Unit = {},
     onDismissUpdateBanner: () -> Unit,
     onShowMessage: (String) -> Unit,
+    isBatteryOptimizationIgnored: Boolean = true,
+    pendingOutboundCount: Int = 0,
+    onOpenPrivacySettings: () -> Unit = {},
+    onOpenMeshRoutes: () -> Unit = {},
+    onOpenBatterySettings: () -> Unit = {},
+    onOpenDebugMenu: () -> Unit = {},
     contentPadding: PaddingValues = PaddingValues(0.dp)
 ) {
     var showConnectDialog by remember { mutableStateOf(false) }
     var showEditNameDialog by remember { mutableStateOf(false) }
     var showPassphraseDialog by remember { mutableStateOf(false) }
+    var secretTapCount by remember { mutableIntStateOf(0) }
+    var lastSecretTapMs by remember { mutableLongStateOf(0L) }
     val clipboardManager = LocalClipboardManager.current
 
     Scaffold(
@@ -149,7 +164,24 @@ fun PeersScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    val secretInteractionSource = remember { MutableInteractionSource() }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable(
+                            interactionSource = secretInteractionSource,
+                            indication = null
+                        ) {
+                            val now = SystemClock.elapsedRealtime()
+                            val next = if (now - lastSecretTapMs > 1800L) 1 else secretTapCount + 1
+                            lastSecretTapMs = now
+                            if (next >= 7) {
+                                secretTapCount = 0
+                                onOpenDebugMenu()
+                            } else {
+                                secretTapCount = next
+                            }
+                        }
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Hub,
                             contentDescription = null,
@@ -173,6 +205,17 @@ fun PeersScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = onOpenPrivacySettings,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("privacy_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = stringResource(R.string.privacy_security_title)
+                        )
+                    }
                     IconButton(
                         onClick = onOpenChangelog,
                         modifier = Modifier
@@ -244,9 +287,11 @@ fun PeersScreen(
                             val globalTitle = stringResource(R.string.global_code_label)
                             MeshVpnControlCard(
                                 meshVpnState = meshVpnState,
+                                pendingOutboundCount = pendingOutboundCount,
                                 onToggleMeshVpn = onToggleMeshVpn,
                                 onRefreshGlobalCode = onRefreshGlobalCode,
                                 onEditPassphrase = { showPassphraseDialog = true },
+                                onOpenMeshRoutes = onOpenMeshRoutes,
                                 onCopyGlobalCode = {
                                     if (meshVpnState.globalInviteCode.isNotBlank()) {
                                         clipboardManager.setText(AnnotatedString(meshVpnState.globalInviteCode))
@@ -287,7 +332,9 @@ fun PeersScreen(
                         item {
                             BackgroundServiceCard(
                                 isRunning = isBackgroundServiceRunning,
-                                onToggle = onToggleBackgroundService
+                                isBatteryOptimizationIgnored = isBatteryOptimizationIgnored,
+                                onToggle = onToggleBackgroundService,
+                                onOpenBatterySettings = onOpenBatterySettings
                             )
                         }
                     }
@@ -334,9 +381,11 @@ fun PeersScreen(
                         val globalTitle = stringResource(R.string.global_code_label)
                         MeshVpnControlCard(
                             meshVpnState = meshVpnState,
+                            pendingOutboundCount = pendingOutboundCount,
                             onToggleMeshVpn = onToggleMeshVpn,
                             onRefreshGlobalCode = onRefreshGlobalCode,
                             onEditPassphrase = { showPassphraseDialog = true },
+                            onOpenMeshRoutes = onOpenMeshRoutes,
                             onCopyGlobalCode = {
                                 if (meshVpnState.globalInviteCode.isNotBlank()) {
                                     clipboardManager.setText(AnnotatedString(meshVpnState.globalInviteCode))
@@ -379,7 +428,9 @@ fun PeersScreen(
                     item {
                         BackgroundServiceCard(
                             isRunning = isBackgroundServiceRunning,
-                            onToggle = onToggleBackgroundService
+                            isBatteryOptimizationIgnored = isBatteryOptimizationIgnored,
+                            onToggle = onToggleBackgroundService,
+                            onOpenBatterySettings = onOpenBatterySettings
                         )
                     }
 
@@ -460,9 +511,11 @@ fun PeersScreen(
 @Composable
 private fun MeshVpnControlCard(
     meshVpnState: MeshVpnState,
+    pendingOutboundCount: Int = 0,
     onToggleMeshVpn: (Boolean) -> Unit,
     onRefreshGlobalCode: () -> Unit,
     onEditPassphrase: () -> Unit,
+    onOpenMeshRoutes: () -> Unit,
     onCopyGlobalCode: () -> Unit,
     onShowQrGlobalCode: () -> Unit
 ) {
@@ -652,17 +705,38 @@ private fun MeshVpnControlCard(
                     )
                 }
 
-                TextButton(
-                    onClick = onEditPassphrase,
-                    modifier = Modifier.testTag("edit_mesh_passphrase_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Lock,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(text = stringResource(R.string.mesh_passphrase_button))
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    TextButton(
+                        onClick = onOpenMeshRoutes,
+                        modifier = Modifier.testTag("mesh_routes_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Route,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (pendingOutboundCount > 0) {
+                                "${stringResource(R.string.mesh_routes_button)} ($pendingOutboundCount)"
+                            } else {
+                                stringResource(R.string.mesh_routes_button)
+                            },
+                            maxLines = 1
+                        )
+                    }
+                    TextButton(
+                        onClick = onEditPassphrase,
+                        modifier = Modifier.testTag("edit_mesh_passphrase_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(text = stringResource(R.string.mesh_passphrase_button), maxLines = 1)
+                    }
                 }
             }
         }
@@ -930,7 +1004,9 @@ private fun LocalNodeServerCard(
 @Composable
 private fun BackgroundServiceCard(
     isRunning: Boolean,
-    onToggle: (Boolean) -> Unit
+    isBatteryOptimizationIgnored: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onOpenBatterySettings: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -940,57 +1016,102 @@ private fun BackgroundServiceCard(
             .fillMaxWidth()
             .testTag("background_service_card")
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isRunning) MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.surfaceVariant
-                        ),
-                    contentAlignment = Alignment.Center
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isRunning) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.NotificationsActive,
+                            contentDescription = null,
+                            tint = if (isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = stringResource(R.string.background_service_title),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = if (isRunning) {
+                                stringResource(R.string.background_service_active)
+                            } else {
+                                stringResource(R.string.background_service_off)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = isRunning,
+                    onCheckedChange = onToggle,
+                    modifier = Modifier.testTag("background_service_switch")
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenBatterySettings)
+                    .testTag("battery_optimization_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.NotificationsActive,
+                        imageVector = Icons.Default.BatteryChargingFull,
                         contentDescription = null,
-                        tint = if (isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Column {
-                    Text(
-                        text = stringResource(R.string.background_service_title),
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Text(
-                        text = if (isRunning) {
-                            stringResource(R.string.background_service_active)
+                        tint = if (isBatteryOptimizationIgnored) {
+                            MaterialTheme.colorScheme.primary
                         } else {
-                            stringResource(R.string.background_service_off)
+                            MaterialTheme.colorScheme.tertiary
                         },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (isRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (isBatteryOptimizationIgnored) {
+                            stringResource(R.string.battery_doze_exempt)
+                        } else {
+                            stringResource(R.string.battery_doze_tap_to_configure)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isBatteryOptimizationIgnored) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            Switch(
-                checked = isRunning,
-                onCheckedChange = onToggle,
-                modifier = Modifier.testTag("background_service_switch")
-            )
         }
     }
 }

@@ -1,8 +1,10 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
@@ -30,6 +32,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class EtherViewModel(application: Application) : AndroidViewModel(application) {
@@ -43,10 +46,23 @@ class EtherViewModel(application: Application) : AndroidViewModel(application) {
     val isWifiDirectScanning: StateFlow<Boolean> = nodeEngine.isWifiDirectScanning
     val meshVpnState: StateFlow<MeshVpnState> = nodeEngine.meshVpnState
     val messagesByPeer: StateFlow<Map<String, List<ChatMessage>>> = nodeEngine.messagesByPeer
+    val pinnedConversations: StateFlow<Set<String>> = nodeEngine.pinnedConversations
+    val pinnedMessagesByConv: StateFlow<Map<String, String>> = nodeEngine.pinnedMessagesByConv
+    val disappearingTtlByConv: StateFlow<Map<String, Long>> = nodeEngine.disappearingTtlByConv
+    val pendingOutboundCount: StateFlow<Int> = nodeEngine.pendingOutboundCount
     val callState: StateFlow<CallState> = nodeEngine.callState
     val remoteVideoFrame: StateFlow<Bitmap?> = nodeEngine.remoteVideoFrame
     val events: SharedFlow<String> = nodeEngine.events
     val isBackgroundServiceRunning: StateFlow<Boolean> = EtherNodeForegroundService.serviceRunningFlow
+
+    private val _isAppLockEnabled = MutableStateFlow(nodeEngine.prefsManager.isAppLockEnabled())
+    val isAppLockEnabled: StateFlow<Boolean> = _isAppLockEnabled.asStateFlow()
+
+    private val _isBiometricLockEnabled = MutableStateFlow(nodeEngine.prefsManager.isBiometricEnabled())
+    val isBiometricLockEnabled: StateFlow<Boolean> = _isBiometricLockEnabled.asStateFlow()
+
+    private val _isAppUnlocked = MutableStateFlow(!nodeEngine.prefsManager.isAppLockEnabled())
+    val isAppUnlocked: StateFlow<Boolean> = _isAppUnlocked.asStateFlow()
 
     private val _updateState = MutableStateFlow(
         GitHubUpdateState(
@@ -279,18 +295,49 @@ class EtherViewModel(application: Application) : AndroidViewModel(application) {
     fun createGroupRoom(name: String, memberPeerIds: List<String>): GroupRoom? =
         nodeEngine.createGroupRoom(name, memberPeerIds)
 
-    fun sendTextMessage(conversationId: String, text: String) =
-        nodeEngine.sendTextMessage(conversationId, text)
+    fun sendTextMessage(
+        conversationId: String,
+        text: String,
+        replyTo: ChatMessage? = null
+    ) = nodeEngine.sendTextMessage(conversationId, text, replyTo)
 
     fun sendMediaMessage(
         conversationId: String,
         uri: Uri,
         forceDocumentMode: Boolean = false,
-        caption: String = ""
-    ) = nodeEngine.sendMediaMessage(conversationId, uri, forceDocumentMode, caption)
+        caption: String = "",
+        replyTo: ChatMessage? = null
+    ) = nodeEngine.sendMediaMessage(conversationId, uri, forceDocumentMode, caption, replyTo)
 
-    fun sendVoiceMessage(conversationId: String, file: File, durationMs: Long) =
-        nodeEngine.sendVoiceMessage(conversationId, file, durationMs)
+    fun sendVoiceMessage(
+        conversationId: String,
+        file: File,
+        durationMs: Long,
+        replyTo: ChatMessage? = null
+    ) = nodeEngine.sendVoiceMessage(conversationId, file, durationMs, replyTo)
+
+    fun toggleReaction(conversationId: String, messageId: String, emoji: String) =
+        nodeEngine.toggleReaction(conversationId, messageId, emoji)
+
+    fun editTextMessage(conversationId: String, messageId: String, newText: String) =
+        nodeEngine.editTextMessage(conversationId, messageId, newText)
+
+    fun deleteMessage(conversationId: String, messageId: String) =
+        nodeEngine.deleteMessage(conversationId, messageId)
+
+    fun clearConversationHistory(conversationId: String) =
+        nodeEngine.clearConversationHistory(conversationId)
+
+    fun togglePinConversation(conversationId: String) =
+        nodeEngine.togglePinConversation(conversationId)
+
+    fun togglePinMessage(conversationId: String, messageId: String) =
+        nodeEngine.togglePinMessage(conversationId, messageId)
+
+    fun setDisappearingTimer(conversationId: String, ttlSeconds: Long) =
+        nodeEngine.setDisappearingTimer(conversationId, ttlSeconds)
+
+    fun pingPeer(peerId: String) = nodeEngine.pingPeer(peerId)
 
     fun sendTyping(conversationId: String, isTyping: Boolean) =
         nodeEngine.sendTyping(conversationId, isTyping)
@@ -308,9 +355,172 @@ class EtherViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleSpeaker() = nodeEngine.toggleSpeaker()
 
+    fun cycleAudioRoute() = nodeEngine.cycleAudioRoute()
+
+    fun toggleNoiseSuppression() = nodeEngine.toggleNoiseSuppression()
+
+    fun toggleEchoCanceler() = nodeEngine.toggleEchoCanceler()
+
     fun toggleCallCamera() = nodeEngine.toggleCallCamera()
 
     fun sendVideoFrameJpeg(jpegBytes: ByteArray) = nodeEngine.sendVideoFrameJpeg(jpegBytes)
+
+    // --- App Lock & Privacy ---
+
+    fun verifyAppLockPin(pin: String): Boolean {
+        val valid = nodeEngine.prefsManager.verifyPin(pin)
+        if (valid) {
+            _isAppUnlocked.value = true
+        }
+        return valid
+    }
+
+    fun unlockByBiometric() {
+        if (_isAppLockEnabled.value) {
+            _isAppUnlocked.value = true
+        }
+    }
+
+    fun lockAppIfEnabled() {
+        if (_isAppLockEnabled.value) {
+            _isAppUnlocked.value = false
+        }
+    }
+
+    fun setAppLockPin(pin: String) {
+        nodeEngine.prefsManager.setPinCode(pin)
+        _isAppLockEnabled.value = true
+        _isAppUnlocked.value = true
+    }
+
+    fun disableAppLock() {
+        nodeEngine.prefsManager.clearAppLock()
+        _isAppLockEnabled.value = false
+        _isBiometricLockEnabled.value = false
+        _isAppUnlocked.value = true
+    }
+
+    fun setBiometricLockEnabled(enabled: Boolean) {
+        val active = enabled && _isAppLockEnabled.value
+        nodeEngine.prefsManager.setBiometricEnabled(active)
+        _isBiometricLockEnabled.value = active
+    }
+
+    fun isBatteryOptimizationIgnored(): Boolean {
+        val pm = getApplication<Application>().getSystemService(Context.POWER_SERVICE) as? PowerManager
+            ?: return true
+        return pm.isIgnoringBatteryOptimizations(getApplication<Application>().packageName)
+    }
+
+    fun exportEncryptedBackupToUri(
+        uri: Uri,
+        password: String,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val bytes = nodeEngine.exportEncryptedBackup(password)
+                val out = getApplication<Application>().contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Не удалось открыть файл для записи")
+                out.use { it.write(bytes) }
+            }
+            withContext(Dispatchers.Main) {
+                onResult(result)
+            }
+        }
+    }
+
+    fun importEncryptedBackupFromUri(
+        uri: Uri,
+        password: String,
+        onResult: (Result<Int>) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val input = getApplication<Application>().contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Не удалось открыть файл копии")
+                val bytes = input.use { it.readBytes() }
+                nodeEngine.importEncryptedBackup(password, bytes).getOrThrow()
+            }
+            withContext(Dispatchers.Main) {
+                onResult(result)
+            }
+        }
+    }
+
+    // --- Hidden Debug Lab Helpers ---
+
+    fun debugSpawnOrGetTestPeer(online: Boolean = true, hops: Int = 1) =
+        nodeEngine.debugSpawnOrGetTestPeer(online = online, hops = hops)
+
+    fun debugCycleTestPeerState() = nodeEngine.debugCycleTestPeerState()
+
+    fun debugSimulateIncomingMessage(
+        text: String,
+        withReply: Boolean = false,
+        ttlSeconds: Long = 0L,
+        emojiReaction: String? = null
+    ) = nodeEngine.debugSimulateIncomingMessage(
+        text = text,
+        withReply = withReply,
+        ttlSeconds = ttlSeconds,
+        emojiReaction = emojiReaction
+    )
+
+    fun debugSimulateIncomingCall(isVideo: Boolean = false) =
+        nodeEngine.debugSimulateIncomingCall(isVideo)
+
+    fun debugSimulateConnectedCall(isVideo: Boolean = false) =
+        nodeEngine.debugSimulateConnectedCall(isVideo)
+
+    fun debugFlushPendingQueue() = nodeEngine.debugFlushPendingQueue()
+
+    fun debugClearPendingQueue() = nodeEngine.debugClearPendingQueue()
+
+    fun debugForcePurgeExpired() = nodeEngine.debugForcePurgeExpired()
+
+    fun debugSimulateAvailableUpdate() {
+        _updateState.update {
+            it.copy(
+                availableUpdate = GitHubReleaseInfo(
+                    tagName = "v9.9.9-test",
+                    releaseTitle = "Тестовый релиз v9.9.9 (Сборка #999)",
+                    releaseNotes = "Симуляция доступного обновления из тестовой панели",
+                    apkDownloadUrl = "https://github.com/example/ether-test/releases/latest",
+                    releaseHtmlUrl = "https://github.com/example/ether-test/releases/latest",
+                    buildNumber = 999,
+                    updatedAtMs = System.currentTimeMillis(),
+                    assetId = 999999L,
+                    apkAssetName = "ether-p2p-v9.9.9-test.apk"
+                ),
+                isDismissed = false,
+                isChecking = false,
+                errorMessage = null,
+                downloadError = null
+            )
+        }
+    }
+
+    fun debugResetSimulatedUpdate() {
+        _updateState.update {
+            it.copy(
+                availableUpdate = null,
+                isDismissed = false,
+                isDownloading = false,
+                downloadProgress = null,
+                downloadedBytes = 0L,
+                totalBytes = -1L,
+                downloadError = null
+            )
+        }
+    }
+
+    fun getApkCacheStats(): Pair<Int, Long> {
+        val dir = File(getApplication<Application>().cacheDir, "apk_updates")
+        if (!dir.exists() || !dir.isDirectory) return 0 to 0L
+        val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+        return files.size to files.sumOf { it.length() }
+    }
 
     override fun onCleared() {
         super.onCleared()

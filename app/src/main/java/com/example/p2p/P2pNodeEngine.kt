@@ -5,7 +5,12 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
 import com.example.audio.VoiceCallEngine
+import com.example.data.AppPreferencesManager
+import com.example.data.EtherBackupBundle
+import com.example.data.LocalBackupManager
 import com.example.data.LocalChatRepository
+import com.example.data.PendingOutboundEntity
+import com.example.model.AudioRouteMode
 import com.example.model.CallState
 import com.example.model.ChatMessage
 import com.example.model.GroupRoom
@@ -29,9 +34,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -51,6 +58,7 @@ class P2pNodeEngine(context: Context) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val repository = LocalChatRepository(appContext)
+    val prefsManager = AppPreferencesManager(appContext)
 
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val nodeId: String = prefs.getString(KEY_NODE_ID, null)
@@ -82,6 +90,18 @@ class P2pNodeEngine(context: Context) {
 
     private val _messagesByPeer = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
     val messagesByPeer: StateFlow<Map<String, List<ChatMessage>>> = _messagesByPeer.asStateFlow()
+
+    private val _pinnedConversations = MutableStateFlow(prefsManager.getPinnedConversations())
+    val pinnedConversations: StateFlow<Set<String>> = _pinnedConversations.asStateFlow()
+
+    private val _pinnedMessagesByConv = MutableStateFlow(prefsManager.getPinnedMessagesByConversation())
+    val pinnedMessagesByConv: StateFlow<Map<String, String>> = _pinnedMessagesByConv.asStateFlow()
+
+    private val _disappearingTtlByConv = MutableStateFlow(prefsManager.getDisappearingTimersByConversation())
+    val disappearingTtlByConv: StateFlow<Map<String, Long>> = _disappearingTtlByConv.asStateFlow()
+
+    val pendingOutboundCount: StateFlow<Int> = repository.observePendingCount()
+        .stateIn(scope, SharingStarted.WhileSubscribed(5000L), 0)
 
     private val _callState = MutableStateFlow<CallState>(CallState.Idle)
     val callState: StateFlow<CallState> = _callState.asStateFlow()
@@ -149,6 +169,7 @@ class P2pNodeEngine(context: Context) {
         if (!historyHydrated) {
             historyHydrated = true
             scope.launch {
+                purgeExpiredMessages()
                 val savedMessages = repository.loadInitialMessagesByPeer()
                 if (savedMessages.isNotEmpty()) {
                     _messagesByPeer.update { current ->
@@ -248,10 +269,17 @@ class P2pNodeEngine(context: Context) {
                 }
 
                 gossipJob = scope.launch {
+                    var tick = 0
                     while (isActive && isStarted) {
                         delay(6000L)
+                        tick++
                         evictStaleIncomingMedia()
+                        purgeExpiredMessages()
                         broadcastMeshGossip()
+                        if (tick % 2 == 0) {
+                            broadcastPing()
+                            flushAllPendingOutbound()
+                        }
                     }
                 }
             }.onFailure { error ->
@@ -465,7 +493,11 @@ class P2pNodeEngine(context: Context) {
         return room
     }
 
-    fun sendTextMessage(conversationId: String, text: String) {
+    fun sendTextMessage(
+        conversationId: String,
+        text: String,
+        replyTo: ChatMessage? = null
+    ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         val me = _localNode.value
@@ -476,6 +508,12 @@ class P2pNodeEngine(context: Context) {
         } else {
             ""
         }
+        val ttlSeconds = _disappearingTtlByConv.value[conversationId] ?: 0L
+        val expiresAt = if (ttlSeconds > 0L) timestamp + ttlSeconds * 1000L else null
+        val replyPreview = replyTo?.let { buildReplyPreview(it) }.orEmpty()
+        val replySender = replyTo?.let {
+            if (it.isFromMe) me.displayName else it.senderName
+        }.orEmpty()
 
         val localMsg = ChatMessage(
             id = msgId,
@@ -485,7 +523,11 @@ class P2pNodeEngine(context: Context) {
             text = trimmed,
             timestamp = timestamp,
             isFromMe = true,
-            delivered = false
+            delivered = false,
+            replyToMessageId = replyTo?.id,
+            replyToSenderName = replySender.ifBlank { null },
+            replyToPreview = replyPreview.ifBlank { null },
+            expiresAt = expiresAt
         )
         appendMessage(conversationId, localMsg)
 
@@ -496,18 +538,27 @@ class P2pNodeEngine(context: Context) {
                 senderName = me.displayName,
                 text = trimmed,
                 timestamp = timestamp,
-                roomId = roomId
+                roomId = roomId,
+                replyToMessageId = replyTo?.id.orEmpty(),
+                replyToSenderName = replySender,
+                replyToPreview = replyPreview,
+                ttlSeconds = ttlSeconds
             )
             if (roomId.isNotBlank()) {
                 val targets = resolveGroupTargets(roomId)
                 var deliveredAny = false
                 targets.forEach { targetId ->
-                    if (sendPacketToPeer(targetId, packet)) deliveredAny = true
+                    if (sendPacketToPeer(targetId, packet)) {
+                        deliveredAny = true
+                    } else {
+                        enqueuePendingPacket(conversationId, targetId, msgId, packet)
+                    }
                 }
                 if (deliveredAny) markMessageDelivered(conversationId, msgId)
-                else _events.tryEmit("Участники группы сейчас не в сети")
+                else _events.tryEmit("В очереди: отправим, когда участники появятся в сети")
             } else if (!sendPacketToPeer(conversationId, packet)) {
-                _events.tryEmit("Нет активного маршрута к узлу")
+                enqueuePendingPacket(conversationId, conversationId, msgId, packet)
+                _events.tryEmit("Собеседник офлайн — сообщение в очереди на отправку")
             }
         }
     }
@@ -516,7 +567,8 @@ class P2pNodeEngine(context: Context) {
         conversationId: String,
         uri: Uri,
         forceDocumentMode: Boolean = false,
-        caption: String = ""
+        caption: String = "",
+        replyTo: ChatMessage? = null
     ) {
         scope.launch {
             when (val prepared = MediaTransferHelper.prepareOutgoingMedia(appContext, uri, forceDocumentMode)) {
@@ -527,17 +579,22 @@ class P2pNodeEngine(context: Context) {
                     _events.tryEmit("Не удалось прочитать выбранный файл")
                 }
                 is MediaPrepareResult.Ready -> {
-                    dispatchPreparedAttachment(conversationId, prepared.attachment, caption)
+                    dispatchPreparedAttachment(conversationId, prepared.attachment, caption, replyTo)
                 }
             }
         }
     }
 
-    fun sendVoiceMessage(conversationId: String, file: File, durationMs: Long) {
+    fun sendVoiceMessage(
+        conversationId: String,
+        file: File,
+        durationMs: Long,
+        replyTo: ChatMessage? = null
+    ) {
         scope.launch {
             when (val prepared = MediaTransferHelper.prepareVoiceAttachment(file, durationMs)) {
                 is MediaPrepareResult.Ready -> {
-                    dispatchPreparedAttachment(conversationId, prepared.attachment, "")
+                    dispatchPreparedAttachment(conversationId, prepared.attachment, "", replyTo)
                 }
                 is MediaPrepareResult.TooLarge -> {
                     _events.tryEmit("Голосовое сообщение слишком большое")
@@ -552,7 +609,8 @@ class P2pNodeEngine(context: Context) {
     private suspend fun dispatchPreparedAttachment(
         conversationId: String,
         att: PreparedMediaAttachment,
-        caption: String
+        caption: String,
+        replyTo: ChatMessage? = null
     ) {
         val me = _localNode.value
         val msgId = UUID.randomUUID().toString()
@@ -563,6 +621,12 @@ class P2pNodeEngine(context: Context) {
         } else {
             ""
         }
+        val ttlSeconds = _disappearingTtlByConv.value[conversationId] ?: 0L
+        val expiresAt = if (ttlSeconds > 0L) timestamp + ttlSeconds * 1000L else null
+        val replyPreview = replyTo?.let { buildReplyPreview(it) }.orEmpty()
+        val replySender = replyTo?.let {
+            if (it.isFromMe) me.displayName else it.senderName
+        }.orEmpty()
 
         val localMsg = ChatMessage(
             id = msgId,
@@ -578,7 +642,11 @@ class P2pNodeEngine(context: Context) {
             mediaMimeType = att.mimeType,
             mediaFileName = att.fileName,
             mediaSizeBytes = att.bytes.size.toLong(),
-            mediaDurationMs = att.durationMs
+            mediaDurationMs = att.durationMs,
+            replyToMessageId = replyTo?.id,
+            replyToSenderName = replySender.ifBlank { null },
+            replyToPreview = replyPreview.ifBlank { null },
+            expiresAt = expiresAt
         )
         appendMessage(conversationId, localMsg)
 
@@ -607,7 +675,11 @@ class P2pNodeEngine(context: Context) {
             timestamp = timestamp,
             caption = caption.trim(),
             durationMs = att.durationMs,
-            roomId = roomId
+            roomId = roomId,
+            replyToMessageId = replyTo?.id.orEmpty(),
+            replyToSenderName = replySender,
+            replyToPreview = replyPreview,
+            ttlSeconds = ttlSeconds
         )
 
         var sentInit = false
@@ -648,6 +720,243 @@ class P2pNodeEngine(context: Context) {
         }
         if (roomId.isNotBlank()) {
             markMessageDelivered(conversationId, msgId)
+        }
+    }
+
+    fun toggleReaction(conversationId: String, messageId: String, emoji: String) {
+        val currentMsg = _messagesByPeer.value[conversationId]?.firstOrNull { it.id == messageId } ?: return
+        val existingUsers = currentMsg.reactions[emoji].orEmpty()
+        val added = nodeId !in existingUsers
+        applyMessageReactionLocally(conversationId, messageId, nodeId, emoji, added)
+
+        val roomId = if (GroupRoom.isGroupConversation(conversationId)) {
+            GroupRoom.extractRoomId(conversationId)
+        } else {
+            ""
+        }
+        val packet = P2pPacket.MessageReaction(
+            messageId = messageId,
+            senderId = nodeId,
+            emoji = emoji,
+            added = added,
+            roomId = roomId
+        )
+        scope.launch {
+            sendOrQueueToConversation(conversationId, messageId, packet)
+        }
+    }
+
+    fun editTextMessage(conversationId: String, messageId: String, newText: String) {
+        val cleaned = newText.trim()
+        if (cleaned.isEmpty()) return
+        applyMessageEditLocally(conversationId, messageId, cleaned)
+
+        val roomId = if (GroupRoom.isGroupConversation(conversationId)) {
+            GroupRoom.extractRoomId(conversationId)
+        } else {
+            ""
+        }
+        val packet = P2pPacket.MessageEdit(
+            messageId = messageId,
+            senderId = nodeId,
+            newText = cleaned,
+            roomId = roomId
+        )
+        scope.launch {
+            sendOrQueueToConversation(conversationId, messageId, packet)
+        }
+    }
+
+    fun deleteMessage(conversationId: String, messageId: String) {
+        removeMessageLocally(conversationId, messageId)
+        val roomId = if (GroupRoom.isGroupConversation(conversationId)) {
+            GroupRoom.extractRoomId(conversationId)
+        } else {
+            ""
+        }
+        val packet = P2pPacket.MessageDelete(
+            messageId = messageId,
+            senderId = nodeId,
+            roomId = roomId
+        )
+        scope.launch {
+            sendOrQueueToConversation(conversationId, messageId, packet)
+        }
+    }
+
+    fun clearConversationHistory(conversationId: String) {
+        _messagesByPeer.update { map -> map - conversationId }
+        if (_pinnedMessagesByConv.value[conversationId] != null) {
+            _pinnedMessagesByConv.value = prefsManager.setPinnedMessage(conversationId, null)
+        }
+        scope.launch { repository.clearConversation(conversationId) }
+        _events.tryEmit("История чата очищена")
+    }
+
+    fun togglePinConversation(conversationId: String) {
+        _pinnedConversations.value = prefsManager.togglePinnedConversation(conversationId)
+    }
+
+    fun togglePinMessage(conversationId: String, messageId: String) {
+        val currentPinned = _pinnedMessagesByConv.value[conversationId]
+        val next = if (currentPinned == messageId) null else messageId
+        _pinnedMessagesByConv.value = prefsManager.setPinnedMessage(conversationId, next)
+    }
+
+    fun setDisappearingTimer(conversationId: String, ttlSeconds: Long) {
+        _disappearingTtlByConv.value = prefsManager.setDisappearingTimer(conversationId, ttlSeconds)
+        val roomId = if (GroupRoom.isGroupConversation(conversationId)) {
+            GroupRoom.extractRoomId(conversationId)
+        } else {
+            ""
+        }
+        val packet = P2pPacket.DisappearingTimerUpdate(
+            senderId = nodeId,
+            ttlSeconds = ttlSeconds,
+            roomId = roomId
+        )
+        scope.launch {
+            sendOrQueueToConversation(conversationId, "ttl_${System.currentTimeMillis()}", packet)
+        }
+        val label = formatTtlLabel(ttlSeconds)
+        _events.tryEmit(
+            if (ttlSeconds > 0L) "Исчезающие сообщения: $label"
+            else "Таймер удаления сообщений выключен"
+        )
+    }
+
+    fun pingPeer(peerId: String) {
+        scope.launch {
+            val sent = sendPacketToPeer(peerId, P2pPacket.Ping(nodeId, System.currentTimeMillis()))
+            if (!sent) {
+                _events.tryEmit("Узел недоступен для измерения задержки")
+            }
+        }
+    }
+
+    suspend fun exportEncryptedBackup(password: String): ByteArray {
+        val allPeers = _peers.value.filterNot { it.id.startsWith("direct-") || it.id.startsWith(DEBUG_PEER_PREFIX) }
+        val allGroups = _groups.value
+        val allMessages = _messagesByPeer.value.values.flatten()
+            .filterNot { it.peerId.startsWith(DEBUG_PEER_PREFIX) }
+        val bundle = EtherBackupBundle(
+            exportedAt = System.currentTimeMillis(),
+            nodeDisplayName = _localNode.value.displayName,
+            peers = allPeers,
+            groups = allGroups,
+            messages = allMessages
+        )
+        return LocalBackupManager.encryptBackup(password, bundle)
+    }
+
+    suspend fun importEncryptedBackup(password: String, encryptedBytes: ByteArray): Result<Int> {
+        val bundle = LocalBackupManager.decryptBackup(password, encryptedBytes)
+            ?: return Result.failure(IllegalArgumentException("Неверный пароль или повреждённый файл копии"))
+
+        repository.savePeers(bundle.peers)
+        repository.saveGroups(bundle.groups)
+        repository.saveMessages(bundle.messages)
+
+        _peers.update { current ->
+            val map = current.associateBy { it.id }.toMutableMap()
+            bundle.peers.forEach { restored ->
+                if (!map.containsKey(restored.id)) {
+                    map[restored.id] = restored
+                }
+            }
+            map.values.toList()
+        }
+        _groups.update { current ->
+            (current + bundle.groups).distinctBy { it.roomId }
+        }
+        _messagesByPeer.update { current ->
+            val merged = current.toMutableMap()
+            bundle.messages.groupBy { it.peerId }.forEach { (convId, restoredList) ->
+                val base = merged[convId].orEmpty()
+                merged[convId] = (base + restoredList).distinctBy { it.id }.sortedBy { it.timestamp }
+            }
+            merged
+        }
+        return Result.success(bundle.messages.size)
+    }
+
+    private suspend fun sendOrQueueToConversation(
+        conversationId: String,
+        messageId: String,
+        packet: P2pPacket
+    ) {
+        if (GroupRoom.isGroupConversation(conversationId)) {
+            val roomId = GroupRoom.extractRoomId(conversationId)
+            resolveGroupTargets(roomId).forEach { targetId ->
+                if (!sendPacketToPeer(targetId, packet)) {
+                    enqueuePendingPacket(conversationId, targetId, messageId, packet)
+                }
+            }
+        } else if (!sendPacketToPeer(conversationId, packet)) {
+            enqueuePendingPacket(conversationId, conversationId, messageId, packet)
+        }
+    }
+
+    private suspend fun enqueuePendingPacket(
+        conversationId: String,
+        targetPeerId: String,
+        messageId: String,
+        packet: P2pPacket
+    ) {
+        if (targetPeerId.startsWith("direct-") || targetPeerId.startsWith(DEBUG_PEER_PREFIX)) return
+        repository.enqueuePendingOutbound(
+            PendingOutboundEntity(
+                id = UUID.randomUUID().toString(),
+                conversationId = conversationId,
+                targetPeerId = targetPeerId,
+                messageId = messageId,
+                packetJson = packet.toJsonString(),
+                createdAt = System.currentTimeMillis(),
+                attempts = 0
+            )
+        )
+    }
+
+    private suspend fun flushPendingOutboundForPeer(peerId: String) {
+        val pending = repository.getPendingOutboundForPeer(peerId)
+        if (pending.isEmpty()) return
+        for (item in pending) {
+            val pkt = P2pPacket.parse(item.packetJson)
+            if (pkt == null) {
+                repository.removePendingOutbound(item.id)
+                continue
+            }
+            if (sendPacketToPeer(peerId, pkt)) {
+                repository.removePendingOutbound(item.id)
+                if (pkt is P2pPacket.TextMessage) {
+                    markMessageDelivered(item.conversationId, item.messageId)
+                }
+            } else {
+                repository.markPendingAttempt(item.id)
+                break
+            }
+        }
+    }
+
+    private suspend fun flushAllPendingOutbound() {
+        val all = repository.getAllPendingOutbound()
+        if (all.isEmpty()) return
+        val grouped = all.groupBy { it.targetPeerId }
+        grouped.keys.forEach { targetId ->
+            flushPendingOutboundForPeer(targetId)
+        }
+    }
+
+    private fun buildReplyPreview(msg: ChatMessage): String {
+        val txt = msg.text.trim()
+        if (txt.isNotEmpty()) return txt.take(90)
+        return when (msg.mediaType) {
+            MessageMediaType.IMAGE -> "📷 Фото"
+            MessageMediaType.GIF -> "🎞️ GIF"
+            MessageMediaType.VIDEO -> "🎬 Видео"
+            MessageMediaType.AUDIO -> "🎤 Голосовое сообщение"
+            MessageMediaType.FILE -> "📎 ${msg.mediaFileName ?: "Файл"}"
+            MessageMediaType.TEXT -> ""
         }
     }
 
@@ -711,6 +1020,7 @@ class P2pNodeEngine(context: Context) {
 
         val audioHost = resolveAudioTargetHost(incoming.peerId, incoming.peerHost)
         val callKey = e2eeManager.getSession(incoming.peerId)?.callKey
+        val hasBt = voiceCallEngine.hasBluetoothOrHeadsetConnected()
         _callState.value = CallState.Connected(
             callId = incoming.callId,
             peerId = incoming.peerId,
@@ -721,6 +1031,8 @@ class P2pNodeEngine(context: Context) {
             isVideoCall = incoming.isVideoCall,
             isCameraOn = incoming.isVideoCall,
             isSpeakerOn = incoming.isVideoCall,
+            audioRoute = if (incoming.isVideoCall) AudioRouteMode.SPEAKER else AudioRouteMode.AUTO,
+            hasBluetoothHeadset = hasBt,
             isE2eeEncrypted = callKey != null
         )
         startCallMediaSession(
@@ -783,8 +1095,45 @@ class P2pNodeEngine(context: Context) {
     fun toggleSpeaker() {
         val current = _callState.value as? CallState.Connected ?: return
         val newSpeaker = !current.isSpeakerOn
-        voiceCallEngine.setSpeakerphoneOn(newSpeaker)
-        _callState.value = current.copy(isSpeakerOn = newSpeaker)
+        val nextRoute = if (newSpeaker) AudioRouteMode.SPEAKER else AudioRouteMode.EARPIECE
+        voiceCallEngine.setAudioRouteMode(nextRoute)
+        _callState.value = current.copy(
+            isSpeakerOn = newSpeaker,
+            audioRoute = nextRoute,
+            hasBluetoothHeadset = voiceCallEngine.hasBluetoothOrHeadsetConnected()
+        )
+    }
+
+    fun cycleAudioRoute() {
+        val current = _callState.value as? CallState.Connected ?: return
+        val hasBt = voiceCallEngine.hasBluetoothOrHeadsetConnected()
+        val modes = buildList {
+            add(AudioRouteMode.EARPIECE)
+            add(AudioRouteMode.SPEAKER)
+            if (hasBt) add(AudioRouteMode.BLUETOOTH)
+        }
+        val idx = modes.indexOf(current.audioRoute)
+        val next = modes[(idx + 1) % modes.size]
+        voiceCallEngine.setAudioRouteMode(next)
+        _callState.value = current.copy(
+            audioRoute = next,
+            isSpeakerOn = next == AudioRouteMode.SPEAKER,
+            hasBluetoothHeadset = hasBt
+        )
+    }
+
+    fun toggleNoiseSuppression() {
+        val current = _callState.value as? CallState.Connected ?: return
+        val next = !current.isNoiseSuppressionEnabled
+        voiceCallEngine.setNoiseSuppressionEnabled(next)
+        _callState.value = current.copy(isNoiseSuppressionEnabled = next)
+    }
+
+    fun toggleEchoCanceler() {
+        val current = _callState.value as? CallState.Connected ?: return
+        val next = !current.isEchoCancelerEnabled
+        voiceCallEngine.setEchoCancelerEnabled(next)
+        _callState.value = current.copy(isEchoCancelerEnabled = next)
     }
 
     fun toggleCallCamera() {
@@ -971,6 +1320,10 @@ class P2pNodeEngine(context: Context) {
                                 safetyFingerprint = e2eeSession?.safetyFingerprint.orEmpty()
                             )
                         )
+                        scope.launch {
+                            flushPendingOutboundForPeer(packet.nodeId)
+                            sendPacketToPeer(packet.nodeId, P2pPacket.Ping(nodeId, System.currentTimeMillis()))
+                        }
                         broadcastMeshGossip()
                     }
 
@@ -1085,6 +1438,11 @@ class P2pNodeEngine(context: Context) {
                 } else {
                     senderPeerId
                 }
+                val expiresAt = if (packet.ttlSeconds > 0L) {
+                    System.currentTimeMillis() + packet.ttlSeconds * 1000L
+                } else {
+                    null
+                }
                 val msg = ChatMessage(
                     id = packet.messageId,
                     peerId = convId,
@@ -1093,7 +1451,11 @@ class P2pNodeEngine(context: Context) {
                     text = packet.text,
                     timestamp = packet.timestamp,
                     isFromMe = false,
-                    delivered = true
+                    delivered = true,
+                    replyToMessageId = packet.replyToMessageId.takeIf { it.isNotBlank() },
+                    replyToSenderName = packet.replyToSenderName.takeIf { it.isNotBlank() },
+                    replyToPreview = packet.replyToPreview.takeIf { it.isNotBlank() },
+                    expiresAt = expiresAt
                 )
                 appendMessage(convId, msg)
                 incrementUnread(convId)
@@ -1154,6 +1516,11 @@ class P2pNodeEngine(context: Context) {
                         fileName = init.fileName,
                         bytes = assembled
                     )
+                    val expiresAt = if (init.ttlSeconds > 0L) {
+                        System.currentTimeMillis() + init.ttlSeconds * 1000L
+                    } else {
+                        null
+                    }
                     val msg = ChatMessage(
                         id = init.messageId,
                         peerId = convId,
@@ -1168,7 +1535,11 @@ class P2pNodeEngine(context: Context) {
                         mediaMimeType = init.mimeType,
                         mediaFileName = init.fileName,
                         mediaSizeBytes = assembled.size.toLong(),
-                        mediaDurationMs = init.durationMs
+                        mediaDurationMs = init.durationMs,
+                        replyToMessageId = init.replyToMessageId.takeIf { it.isNotBlank() },
+                        replyToSenderName = init.replyToSenderName.takeIf { it.isNotBlank() },
+                        replyToPreview = init.replyToPreview.takeIf { it.isNotBlank() },
+                        expiresAt = expiresAt
                     )
                     appendMessage(convId, msg)
                     incrementUnread(convId)
@@ -1189,6 +1560,56 @@ class P2pNodeEngine(context: Context) {
                     )
                     reply(P2pPacket.DeliveryAck(init.messageId))
                 }
+            }
+
+            is P2pPacket.MessageReaction -> {
+                val convId = if (packet.roomId.isNotBlank()) {
+                    "${GroupRoom.GROUP_CONVERSATION_PREFIX}${packet.roomId}"
+                } else {
+                    senderPeerId
+                }
+                applyMessageReactionLocally(convId, packet.messageId, packet.senderId, packet.emoji, packet.added)
+            }
+
+            is P2pPacket.MessageEdit -> {
+                val convId = if (packet.roomId.isNotBlank()) {
+                    "${GroupRoom.GROUP_CONVERSATION_PREFIX}${packet.roomId}"
+                } else {
+                    senderPeerId
+                }
+                applyMessageEditLocally(convId, packet.messageId, packet.newText)
+            }
+
+            is P2pPacket.MessageDelete -> {
+                val convId = if (packet.roomId.isNotBlank()) {
+                    "${GroupRoom.GROUP_CONVERSATION_PREFIX}${packet.roomId}"
+                } else {
+                    senderPeerId
+                }
+                removeMessageLocally(convId, packet.messageId)
+            }
+
+            is P2pPacket.DisappearingTimerUpdate -> {
+                val convId = if (packet.roomId.isNotBlank()) {
+                    "${GroupRoom.GROUP_CONVERSATION_PREFIX}${packet.roomId}"
+                } else {
+                    senderPeerId
+                }
+                _disappearingTtlByConv.value = prefsManager.setDisappearingTimer(convId, packet.ttlSeconds)
+                val label = formatTtlLabel(packet.ttlSeconds)
+                _events.tryEmit(
+                    if (packet.ttlSeconds > 0L) "Собеседник включил автоудаление: $label"
+                    else "Собеседник отключил автоудаление сообщений"
+                )
+            }
+
+            is P2pPacket.Ping -> {
+                reply(P2pPacket.Pong(nodeId, packet.sentAtMs))
+            }
+
+            is P2pPacket.Pong -> {
+                val rtt = (System.currentTimeMillis() - packet.sentAtMs).coerceIn(1L, 9999L)
+                updatePeerPing(senderPeerId, rtt)
             }
 
             is P2pPacket.DeliveryAck -> {
@@ -1237,6 +1658,7 @@ class P2pNodeEngine(context: Context) {
                     )
                     val isVideo = outgoing.isVideoCall || packet.isVideo
                     val callKey = e2eeManager.getSession(outgoing.peerId)?.callKey
+                    val hasBt = voiceCallEngine.hasBluetoothOrHeadsetConnected()
                     _callState.value = CallState.Connected(
                         callId = outgoing.callId,
                         peerId = outgoing.peerId,
@@ -1247,6 +1669,8 @@ class P2pNodeEngine(context: Context) {
                         isVideoCall = isVideo,
                         isCameraOn = isVideo,
                         isSpeakerOn = isVideo,
+                        audioRoute = if (isVideo) AudioRouteMode.SPEAKER else AudioRouteMode.AUTO,
+                        hasBluetoothHeadset = hasBt,
                         isE2eeEncrypted = callKey != null
                     )
                     startCallMediaSession(
@@ -1405,6 +1829,7 @@ class P2pNodeEngine(context: Context) {
                 )
             }
         }
+        scope.launch { flushPendingOutboundForPeer(meshPeer.nodeId) }
     }
 
     private fun handleDiscoveredPeer(discovered: DiscoveredPeer) {
@@ -1569,6 +1994,254 @@ class P2pNodeEngine(context: Context) {
         }
     }
 
+    private fun broadcastPing() {
+        val ping = P2pPacket.Ping(nodeId, System.currentTimeMillis())
+        sessions.values.forEach { session ->
+            if (session.isActive()) {
+                scope.launch { session.send(ping) }
+            }
+        }
+    }
+
+    private fun updatePeerPing(peerId: String, rttMs: Long) {
+        _peers.update { list ->
+            list.map {
+                if (it.id == peerId) it.copy(pingMs = rttMs) else it
+            }
+        }
+    }
+
+    private fun applyMessageReactionLocally(
+        conversationId: String,
+        messageId: String,
+        reactorId: String,
+        emoji: String,
+        added: Boolean
+    ) {
+        var updatedReactions: Map<String, List<String>>? = null
+        _messagesByPeer.update { map ->
+            val list = map[conversationId] ?: return@update map
+            var changed = false
+            val next = list.map { msg ->
+                if (msg.id == messageId) {
+                    changed = true
+                    val currentMap = msg.reactions.toMutableMap()
+                    val currentUsers = currentMap[emoji].orEmpty().toMutableList()
+                    if (added) {
+                        if (reactorId !in currentUsers) currentUsers.add(reactorId)
+                    } else {
+                        currentUsers.removeAll { it == reactorId }
+                    }
+                    if (currentUsers.isEmpty()) currentMap.remove(emoji)
+                    else currentMap[emoji] = currentUsers
+                    updatedReactions = currentMap
+                    msg.copy(reactions = currentMap)
+                } else {
+                    msg
+                }
+            }
+            if (changed) map + (conversationId to next) else map
+        }
+        updatedReactions?.let { reactions ->
+            scope.launch { repository.updateMessageReactions(messageId, reactions) }
+        }
+    }
+
+    private fun applyMessageEditLocally(conversationId: String, messageId: String, newText: String) {
+        _messagesByPeer.update { map ->
+            val list = map[conversationId] ?: return@update map
+            map + (conversationId to list.map {
+                if (it.id == messageId) it.copy(text = newText, isEdited = true) else it
+            })
+        }
+        scope.launch { repository.updateMessageText(messageId, newText) }
+    }
+
+    private fun removeMessageLocally(conversationId: String, messageId: String) {
+        var removedFilePath: String? = null
+        _messagesByPeer.update { map ->
+            val list = map[conversationId] ?: return@update map
+            val target = list.firstOrNull { it.id == messageId } ?: return@update map
+            if (!target.isFromMe) {
+                removedFilePath = target.mediaLocalPath
+            }
+            val next = list.filterNot { it.id == messageId }
+            if (next.isEmpty()) map - conversationId else map + (conversationId to next)
+        }
+        if (_pinnedMessagesByConv.value[conversationId] == messageId) {
+            _pinnedMessagesByConv.value = prefsManager.setPinnedMessage(conversationId, null)
+        }
+        scope.launch {
+            repository.deleteMessageById(messageId)
+            removedFilePath?.let { path -> runCatching { File(path).delete() } }
+        }
+    }
+
+    suspend fun purgeExpiredMessages() {
+        val now = System.currentTimeMillis()
+        val expiredFromDb = repository.purgeExpiredMessages(now)
+        val expiredIds = expiredFromDb.map { it.id }.toMutableSet()
+        _messagesByPeer.update { map ->
+            var changed = false
+            val nextMap = LinkedHashMap<String, List<ChatMessage>>()
+            map.forEach { (convId, list) ->
+                val kept = list.filter { msg ->
+                    val exp = msg.expiresAt
+                    val isExp = exp != null && exp <= now
+                    if (isExp) {
+                        expiredIds.add(msg.id)
+                        changed = true
+                    }
+                    !isExp
+                }
+                if (kept.isNotEmpty()) nextMap[convId] = kept
+            }
+            if (changed) nextMap else map
+        }
+        expiredFromDb.forEach { msg ->
+            if (!msg.isFromMe && !msg.mediaLocalPath.isNullOrBlank()) {
+                runCatching { File(msg.mediaLocalPath).delete() }
+            }
+        }
+        if (expiredIds.isNotEmpty()) {
+            _pinnedMessagesByConv.value.entries
+                .filter { it.value in expiredIds }
+                .forEach { (convId, _) ->
+                    _pinnedMessagesByConv.value = prefsManager.setPinnedMessage(convId, null)
+                }
+        }
+    }
+
+    // --- Hidden Debug / Simulation Helpers ---
+
+    fun debugSpawnOrGetTestPeer(online: Boolean = true, hops: Int = 1): PeerNode {
+        val id = "${DEBUG_PEER_PREFIX}01"
+        val existing = _peers.value.firstOrNull { it.id == id }
+        val peer = PeerNode(
+            id = id,
+            displayName = "Тест-Узел (Lab)",
+            host = "127.0.0.1",
+            tcpPort = 50500,
+            udpPort = 50501,
+            meshIp = "10.77.250.1",
+            hops = hops,
+            viaNodeId = if (hops > 1) "relay-lab-node" else null,
+            pingMs = if (online) (if (hops > 1) 42L else 8L) else null,
+            connectionState = if (online) PeerConnectionState.CONNECTED else PeerConnectionState.OFFLINE,
+            lastSeenAt = System.currentTimeMillis(),
+            unreadCount = existing?.unreadCount ?: 0,
+            isE2eeActive = true,
+            safetyFingerprint = "7F2A-91C4-E08B"
+        )
+        _peers.update { list ->
+            val filtered = list.filterNot { it.id == id }
+            listOf(peer) + filtered
+        }
+        return peer
+    }
+
+    fun debugCycleTestPeerState(): PeerNode {
+        val current = _peers.value.firstOrNull { it.id == "${DEBUG_PEER_PREFIX}01" }
+        val next = when {
+            current == null -> debugSpawnOrGetTestPeer(online = true, hops = 1)
+            current.connectionState == PeerConnectionState.CONNECTED && current.hops == 1 ->
+                debugSpawnOrGetTestPeer(online = true, hops = 2)
+            current.connectionState == PeerConnectionState.CONNECTED ->
+                debugSpawnOrGetTestPeer(online = false, hops = 1)
+            else ->
+                debugSpawnOrGetTestPeer(online = true, hops = 1)
+        }
+        return next
+    }
+
+    fun debugSimulateIncomingMessage(
+        text: String,
+        withReply: Boolean = false,
+        ttlSeconds: Long = 0L,
+        emojiReaction: String? = null
+    ) {
+        val testPeer = debugSpawnOrGetTestPeer(online = true, hops = 1)
+        val existing = _messagesByPeer.value[testPeer.id].orEmpty()
+        val replyTarget = if (withReply) existing.lastOrNull() else null
+        val now = System.currentTimeMillis()
+        val msg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            peerId = testPeer.id,
+            senderId = testPeer.id,
+            senderName = testPeer.displayName,
+            text = text,
+            timestamp = now,
+            isFromMe = false,
+            delivered = true,
+            replyToMessageId = replyTarget?.id,
+            replyToSenderName = replyTarget?.let { if (it.isFromMe) _localNode.value.displayName else it.senderName },
+            replyToPreview = replyTarget?.let { buildReplyPreview(it) },
+            reactions = if (!emojiReaction.isNullOrBlank()) mapOf(emojiReaction to listOf(testPeer.id)) else emptyMap(),
+            expiresAt = if (ttlSeconds > 0L) now + ttlSeconds * 1000L else null
+        )
+        appendMessage(testPeer.id, msg)
+        incrementUnread(testPeer.id)
+    }
+
+    fun debugSimulateIncomingCall(isVideo: Boolean = false) {
+        if (_callState.value !is CallState.Idle) return
+        val testPeer = debugSpawnOrGetTestPeer(online = true, hops = 1)
+        _callState.value = CallState.Incoming(
+            callId = "dbg-call-${System.currentTimeMillis()}",
+            peerId = testPeer.id,
+            peerName = testPeer.displayName,
+            peerHost = "127.0.0.1",
+            remoteUdpPort = 50501,
+            isVideoCall = isVideo,
+            isE2eeEncrypted = true
+        )
+        voiceCallEngine.startRingtoneAlert()
+    }
+
+    fun debugSimulateConnectedCall(isVideo: Boolean = false) {
+        val testPeer = debugSpawnOrGetTestPeer(online = true, hops = 1)
+        voiceCallEngine.stopRingtoneAlert()
+        _callState.value = CallState.Connected(
+            callId = "dbg-live-${System.currentTimeMillis()}",
+            peerId = testPeer.id,
+            peerName = testPeer.displayName,
+            peerHost = "127.0.0.1",
+            remoteUdpPort = 50501,
+            startedAtMillis = System.currentTimeMillis(),
+            isVideoCall = isVideo,
+            isCameraOn = isVideo,
+            isSpeakerOn = isVideo,
+            audioRoute = if (isVideo) AudioRouteMode.SPEAKER else AudioRouteMode.AUTO,
+            hasBluetoothHeadset = voiceCallEngine.hasBluetoothOrHeadsetConnected(),
+            isNoiseSuppressionEnabled = true,
+            isEchoCancelerEnabled = true,
+            localAudioLevel = 0.35f,
+            remoteAudioLevel = 0.25f,
+            isE2eeEncrypted = true
+        )
+    }
+
+    fun debugFlushPendingQueue() {
+        scope.launch {
+            flushAllPendingOutbound()
+            _events.tryEmit("Попытка отправки очереди выполнена")
+        }
+    }
+
+    fun debugClearPendingQueue() {
+        scope.launch {
+            repository.clearAllPendingOutbound()
+            _events.tryEmit("Очередь офлайн-сообщений очищена")
+        }
+    }
+
+    fun debugForcePurgeExpired() {
+        scope.launch {
+            purgeExpiredMessages()
+            _events.tryEmit("Проверка истёкших сообщений выполнена")
+        }
+    }
+
     private fun appendMessage(conversationId: String, message: ChatMessage) {
         _messagesByPeer.update { map ->
             val current = map[conversationId].orEmpty()
@@ -1682,7 +2355,15 @@ class P2pNodeEngine(context: Context) {
         private const val FAILED_CONNECT_COOLDOWN_MS = 12_000L
         private const val INCOMING_MEDIA_TTL_MS = 180_000L
         private const val PEER_PERSIST_INTERVAL_MS = 20_000L
+        internal const val DEBUG_PEER_PREFIX = "debug-lab-"
         private val PRIVATE_172_REGEX = Regex("^172\\.(1[6-9]|2\\d|3[01])\\.")
+
+        internal fun formatTtlLabel(ttlSeconds: Long): String = when {
+            ttlSeconds <= 0L -> "Выкл."
+            ttlSeconds < 60L -> "$ttlSeconds сек."
+            ttlSeconds < 3600L -> "${ttlSeconds / 60L} мин."
+            else -> "${ttlSeconds / 3600L} ч."
+        }
 
         @Volatile
         private var INSTANCE: P2pNodeEngine? = null

@@ -459,5 +459,66 @@ class ExampleUnitTest {
         assertEquals("", NodeCodeCodec.encode("192.168.1.1.", 50500))
         assertEquals("", NodeCodeCodec.encode("192.168.1.1", 0))
     }
+
+    @Test
+    fun pinHashIsDeterministicAndRejectsWrongPin() {
+        val salt = ByteArray(16) { (it + 3).toByte() }
+        val hash1 = com.example.data.AppPreferencesManager.hashPin("4829", salt)
+        val hash2 = com.example.data.AppPreferencesManager.hashPin("4829", salt)
+        val wrongHash = com.example.data.AppPreferencesManager.hashPin("0000", salt)
+        assertTrue(hash1.contentEquals(hash2))
+        assertFalse(hash1.contentEquals(wrongHash))
+    }
+
+    @Test
+    fun inChatMessageFiltersAndPinnedThreadSortingWork() {
+        val mText = com.example.model.ChatMessage("1", "p1", "me", "Я", "Встреча в 18:00", 100L, true)
+        val mImg = com.example.model.ChatMessage(
+            id = "2", peerId = "p1", senderId = "p1", senderName = "Алиса",
+            text = "Скриншот", timestamp = 200L, isFromMe = false,
+            mediaType = com.example.model.MessageMediaType.IMAGE, mediaFileName = "shot.png"
+        )
+        val mVoice = com.example.model.ChatMessage(
+            id = "3", peerId = "p1", senderId = "p1", senderName = "Алиса",
+            text = "", timestamp = 300L, isFromMe = false,
+            mediaType = com.example.model.MessageMediaType.AUDIO, mediaFileName = "voice.m4a"
+        )
+        val mFile = com.example.model.ChatMessage(
+            id = "4", peerId = "p1", senderId = "me", senderName = "Я",
+            text = "", timestamp = 400L, isFromMe = true,
+            mediaType = com.example.model.MessageMediaType.FILE, mediaFileName = "spec.pdf"
+        )
+        val all = listOf(mText, mImg, mVoice, mFile)
+
+        assertEquals(listOf("2"), com.example.ui.screens.filterChatMessages(all, "", com.example.ui.screens.ChatAttachmentFilter.MEDIA).map { it.id })
+        assertEquals(listOf("3"), com.example.ui.screens.filterChatMessages(all, "", com.example.ui.screens.ChatAttachmentFilter.VOICE).map { it.id })
+        assertEquals(listOf("4"), com.example.ui.screens.filterChatMessages(all, "spec", com.example.ui.screens.ChatAttachmentFilter.FILES).map { it.id })
+        assertEquals(listOf("1"), com.example.ui.screens.filterChatMessages(all, "встреча", com.example.ui.screens.ChatAttachmentFilter.ALL).map { it.id })
+
+        val pinnedOld = com.example.ui.screens.ChatThreadItem(
+            conversationId = "p_old",
+            displayName = "Борис",
+            isGroup = false,
+            memberCount = 2,
+            connectionState = PeerConnectionState.OFFLINE,
+            isTyping = false,
+            unreadCount = 0,
+            lastMessage = mText,
+            isPinned = true
+        )
+        val unpinnedRecent = com.example.ui.screens.ChatThreadItem(
+            conversationId = "p_new",
+            displayName = "Алиса",
+            isGroup = false,
+            memberCount = 2,
+            connectionState = PeerConnectionState.CONNECTED,
+            isTyping = false,
+            unreadCount = 2,
+            lastMessage = mFile,
+            isPinned = false
+        )
+        val sorted = com.example.ui.screens.sortChatThreads(listOf(unpinnedRecent, pinnedOld))
+        assertEquals(listOf("p_old", "p_new"), sorted.map { it.conversationId })
+    }
 }
 

@@ -99,8 +99,21 @@ data class ChatMessage(
     val mediaMimeType: String? = null,
     val mediaFileName: String? = null,
     val mediaSizeBytes: Long = 0L,
-    val mediaDurationMs: Long = 0L
+    val mediaDurationMs: Long = 0L,
+    val replyToMessageId: String? = null,
+    val replyToSenderName: String? = null,
+    val replyToPreview: String? = null,
+    val reactions: Map<String, List<String>> = emptyMap(),
+    val isEdited: Boolean = false,
+    val expiresAt: Long? = null
 )
+
+enum class AudioRouteMode {
+    AUTO,
+    EARPIECE,
+    SPEAKER,
+    BLUETOOTH
+}
 
 sealed class CallState {
     data object Idle : CallState()
@@ -135,6 +148,10 @@ sealed class CallState {
         val isCameraOn: Boolean = false,
         val isMuted: Boolean = false,
         val isSpeakerOn: Boolean = false,
+        val audioRoute: AudioRouteMode = AudioRouteMode.AUTO,
+        val hasBluetoothHeadset: Boolean = false,
+        val isNoiseSuppressionEnabled: Boolean = true,
+        val isEchoCancelerEnabled: Boolean = true,
         val localAudioLevel: Float = 0f,
         val remoteAudioLevel: Float = 0f,
         val isE2eeEncrypted: Boolean = false
@@ -189,7 +206,11 @@ sealed class P2pPacket {
         val senderName: String,
         val text: String,
         val timestamp: Long,
-        val roomId: String = ""
+        val roomId: String = "",
+        val replyToMessageId: String = "",
+        val replyToSenderName: String = "",
+        val replyToPreview: String = "",
+        val ttlSeconds: Long = 0L
     ) : P2pPacket() {
         override fun toJsonString(): String = JSONObject().apply {
             put("type", TYPE_TEXT)
@@ -199,6 +220,10 @@ sealed class P2pPacket {
             put("text", text)
             put("timestamp", timestamp)
             if (roomId.isNotBlank()) put("roomId", roomId)
+            if (replyToMessageId.isNotBlank()) put("replyToMessageId", replyToMessageId)
+            if (replyToSenderName.isNotBlank()) put("replyToSenderName", replyToSenderName)
+            if (replyToPreview.isNotBlank()) put("replyToPreview", replyToPreview)
+            if (ttlSeconds > 0L) put("ttlSeconds", ttlSeconds)
         }.toString()
     }
 
@@ -215,7 +240,11 @@ sealed class P2pPacket {
         val timestamp: Long,
         val caption: String = "",
         val durationMs: Long = 0L,
-        val roomId: String = ""
+        val roomId: String = "",
+        val replyToMessageId: String = "",
+        val replyToSenderName: String = "",
+        val replyToPreview: String = "",
+        val ttlSeconds: Long = 0L
     ) : P2pPacket() {
         override fun toJsonString(): String = JSONObject().apply {
             put("type", TYPE_MEDIA_INIT)
@@ -232,6 +261,10 @@ sealed class P2pPacket {
             put("caption", caption)
             put("durationMs", durationMs)
             if (roomId.isNotBlank()) put("roomId", roomId)
+            if (replyToMessageId.isNotBlank()) put("replyToMessageId", replyToMessageId)
+            if (replyToSenderName.isNotBlank()) put("replyToSenderName", replyToSenderName)
+            if (replyToPreview.isNotBlank()) put("replyToPreview", replyToPreview)
+            if (ttlSeconds > 0L) put("ttlSeconds", ttlSeconds)
         }.toString()
     }
 
@@ -374,6 +407,86 @@ sealed class P2pPacket {
         }.toString()
     }
 
+    data class MessageReaction(
+        val messageId: String,
+        val senderId: String,
+        val emoji: String,
+        val added: Boolean,
+        val roomId: String = ""
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_REACTION)
+            put("messageId", messageId)
+            put("senderId", senderId)
+            put("emoji", emoji)
+            put("added", added)
+            if (roomId.isNotBlank()) put("roomId", roomId)
+        }.toString()
+    }
+
+    data class MessageEdit(
+        val messageId: String,
+        val senderId: String,
+        val newText: String,
+        val roomId: String = ""
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_EDIT)
+            put("messageId", messageId)
+            put("senderId", senderId)
+            put("newText", newText)
+            if (roomId.isNotBlank()) put("roomId", roomId)
+        }.toString()
+    }
+
+    data class MessageDelete(
+        val messageId: String,
+        val senderId: String,
+        val roomId: String = ""
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_DELETE)
+            put("messageId", messageId)
+            put("senderId", senderId)
+            if (roomId.isNotBlank()) put("roomId", roomId)
+        }.toString()
+    }
+
+    data class DisappearingTimerUpdate(
+        val senderId: String,
+        val ttlSeconds: Long,
+        val roomId: String = ""
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_TTL_UPDATE)
+            put("senderId", senderId)
+            put("ttlSeconds", ttlSeconds)
+            if (roomId.isNotBlank()) put("roomId", roomId)
+        }.toString()
+    }
+
+    data class Ping(
+        val senderId: String,
+        val sentAtMs: Long
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_PING)
+            put("senderId", senderId)
+            put("sentAtMs", sentAtMs)
+        }.toString()
+    }
+
+    data class Pong(
+        val senderId: String,
+        val sentAtMs: Long
+    ) : P2pPacket() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", TYPE_PONG)
+            put("senderId", senderId)
+            put("sentAtMs", sentAtMs)
+        }.toString()
+    }
+
     companion object {
         const val TYPE_HELLO = "HELLO"
         const val TYPE_KEY_EXCHANGE = "KEY_EXCHANGE"
@@ -390,6 +503,12 @@ sealed class P2pPacket {
         const val TYPE_CALL_END = "CALL_END"
         const val TYPE_MESH_GOSSIP = "MESH_GOSSIP"
         const val TYPE_MESH_RELAY = "MESH_RELAY"
+        const val TYPE_REACTION = "REACTION"
+        const val TYPE_EDIT = "EDIT"
+        const val TYPE_DELETE = "DELETE"
+        const val TYPE_TTL_UPDATE = "TTL_UPDATE"
+        const val TYPE_PING = "PING"
+        const val TYPE_PONG = "PONG"
 
         fun parse(raw: String): P2pPacket? {
             return runCatching {
@@ -416,7 +535,11 @@ sealed class P2pPacket {
                         senderName = json.optString("senderName", "Узел"),
                         text = json.getString("text"),
                         timestamp = json.optLong("timestamp", System.currentTimeMillis()),
-                        roomId = json.optString("roomId", "")
+                        roomId = json.optString("roomId", ""),
+                        replyToMessageId = json.optString("replyToMessageId", ""),
+                        replyToSenderName = json.optString("replyToSenderName", ""),
+                        replyToPreview = json.optString("replyToPreview", ""),
+                        ttlSeconds = json.optLong("ttlSeconds", 0L)
                     )
                     TYPE_MEDIA_INIT -> {
                         val parsedMedia = runCatching {
@@ -435,7 +558,11 @@ sealed class P2pPacket {
                             timestamp = json.optLong("timestamp", System.currentTimeMillis()),
                             caption = json.optString("caption", ""),
                             durationMs = json.optLong("durationMs", 0L),
-                            roomId = json.optString("roomId", "")
+                            roomId = json.optString("roomId", ""),
+                            replyToMessageId = json.optString("replyToMessageId", ""),
+                            replyToSenderName = json.optString("replyToSenderName", ""),
+                            replyToPreview = json.optString("replyToPreview", ""),
+                            ttlSeconds = json.optLong("ttlSeconds", 0L)
                         )
                     }
                     TYPE_MEDIA_CHUNK -> MediaChunk(
@@ -512,6 +639,37 @@ sealed class P2pPacket {
                         senderId = json.getString("senderId"),
                         ttl = json.optInt("ttl", 3),
                         innerPayload = json.getString("innerPayload")
+                    )
+                    TYPE_REACTION -> MessageReaction(
+                        messageId = json.getString("messageId"),
+                        senderId = json.getString("senderId"),
+                        emoji = json.getString("emoji"),
+                        added = json.optBoolean("added", true),
+                        roomId = json.optString("roomId", "")
+                    )
+                    TYPE_EDIT -> MessageEdit(
+                        messageId = json.getString("messageId"),
+                        senderId = json.getString("senderId"),
+                        newText = json.getString("newText"),
+                        roomId = json.optString("roomId", "")
+                    )
+                    TYPE_DELETE -> MessageDelete(
+                        messageId = json.getString("messageId"),
+                        senderId = json.getString("senderId"),
+                        roomId = json.optString("roomId", "")
+                    )
+                    TYPE_TTL_UPDATE -> DisappearingTimerUpdate(
+                        senderId = json.getString("senderId"),
+                        ttlSeconds = json.optLong("ttlSeconds", 0L),
+                        roomId = json.optString("roomId", "")
+                    )
+                    TYPE_PING -> Ping(
+                        senderId = json.getString("senderId"),
+                        sentAtMs = json.optLong("sentAtMs", System.currentTimeMillis())
+                    )
+                    TYPE_PONG -> Pong(
+                        senderId = json.getString("senderId"),
+                        sentAtMs = json.optLong("sentAtMs", 0L)
                     )
                     else -> null
                 }

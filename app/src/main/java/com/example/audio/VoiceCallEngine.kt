@@ -25,6 +25,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.model.AudioRouteMode
 import com.example.p2p.PeerE2eeCrypto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -107,6 +108,15 @@ class VoiceCallEngine(
 
     @Volatile
     private var isMuted = false
+
+    @Volatile
+    private var currentAudioRoute = AudioRouteMode.AUTO
+
+    @Volatile
+    private var noiseSuppressionEnabled = true
+
+    @Volatile
+    private var echoCancelerEnabled = true
 
     @Volatile
     private var localLevel = 0f
@@ -234,6 +244,7 @@ class VoiceCallEngine(
         callStartedAtMs = System.currentTimeMillis()
         isCallActive = true
         isMuted = false
+        currentAudioRoute = if (speakerDefault) AudioRouteMode.SPEAKER else AudioRouteMode.AUTO
         localLevel = 0f
         remoteLevel = 0f
         videoFrameSeq = 0
@@ -242,7 +253,7 @@ class VoiceCallEngine(
         _remoteVideoFrame.value = null
 
         requestCallAudioFocus()
-        configureAudioRouting(speakerOn = speakerDefault)
+        applyAudioRoute(currentAudioRoute)
 
         udpReceiveJob = scope.launch(Dispatchers.IO) {
             runUdpReceiveLoop(gen)
@@ -317,9 +328,42 @@ class VoiceCallEngine(
         }
     }
 
+    fun setAudioRouteMode(mode: AudioRouteMode) {
+        currentAudioRoute = mode
+        applyAudioRoute(mode)
+    }
+
     @Suppress("DEPRECATION")
     fun setSpeakerphoneOn(enabled: Boolean) {
-        configureAudioRouting(speakerOn = enabled)
+        setAudioRouteMode(if (enabled) AudioRouteMode.SPEAKER else AudioRouteMode.EARPIECE)
+    }
+
+    fun setNoiseSuppressionEnabled(enabled: Boolean) {
+        noiseSuppressionEnabled = enabled
+        runCatching { noiseSuppressor?.enabled = enabled }
+    }
+
+    fun setEchoCancelerEnabled(enabled: Boolean) {
+        echoCancelerEnabled = enabled
+        runCatching { echoCanceler?.enabled = enabled }
+    }
+
+    @Suppress("DEPRECATION")
+    fun hasBluetoothOrHeadsetConnected(): Boolean {
+        val manager = audioManager ?: return false
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                manager.availableCommunicationDevices.any {
+                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+            } else {
+                manager.isBluetoothScoOn || manager.isWiredHeadsetOn
+            }
+        }.getOrDefault(false)
     }
 
     @Suppress("DEPRECATION")
@@ -362,35 +406,80 @@ class VoiceCallEngine(
     }
 
     @Suppress("DEPRECATION")
-    private fun configureAudioRouting(speakerOn: Boolean) {
+    private fun applyAudioRoute(mode: AudioRouteMode) {
         val manager = audioManager ?: return
         runCatching {
             manager.mode = AudioManager.MODE_IN_COMMUNICATION
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (speakerOn) {
-                    val speaker = manager.availableCommunicationDevices
-                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                    if (speaker != null) {
-                        manager.setCommunicationDevice(speaker)
-                    } else {
-                        manager.isSpeakerphoneOn = true
+                val devices = manager.availableCommunicationDevices
+                when (mode) {
+                    AudioRouteMode.SPEAKER -> {
+                        val speaker = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                        if (speaker != null) {
+                            manager.setCommunicationDevice(speaker)
+                        } else {
+                            manager.isSpeakerphoneOn = true
+                        }
                     }
-                } else {
-                    val headset = manager.availableCommunicationDevices.firstOrNull {
-                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    AudioRouteMode.BLUETOOTH -> {
+                        val bt = devices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                        }
+                        if (bt != null) {
+                            manager.setCommunicationDevice(bt)
+                        } else {
+                            manager.clearCommunicationDevice()
+                            manager.isSpeakerphoneOn = false
+                        }
                     }
-                    if (headset != null) {
-                        manager.setCommunicationDevice(headset)
-                    } else {
-                        manager.clearCommunicationDevice()
-                        manager.isSpeakerphoneOn = false
+                    AudioRouteMode.EARPIECE -> {
+                        val earpiece = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+                        if (earpiece != null) {
+                            manager.setCommunicationDevice(earpiece)
+                        } else {
+                            manager.clearCommunicationDevice()
+                            manager.isSpeakerphoneOn = false
+                        }
+                    }
+                    AudioRouteMode.AUTO -> {
+                        val headset = devices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                        }
+                        if (headset != null) {
+                            manager.setCommunicationDevice(headset)
+                        } else {
+                            manager.clearCommunicationDevice()
+                            manager.isSpeakerphoneOn = false
+                        }
                     }
                 }
             } else {
-                manager.isSpeakerphoneOn = speakerOn
+                when (mode) {
+                    AudioRouteMode.SPEAKER -> {
+                        if (manager.isBluetoothScoOn) manager.stopBluetoothSco()
+                        manager.isBluetoothScoOn = false
+                        manager.isSpeakerphoneOn = true
+                    }
+                    AudioRouteMode.BLUETOOTH -> {
+                        manager.isSpeakerphoneOn = false
+                        runCatching { manager.startBluetoothSco() }
+                        manager.isBluetoothScoOn = true
+                    }
+                    AudioRouteMode.EARPIECE -> {
+                        if (manager.isBluetoothScoOn) manager.stopBluetoothSco()
+                        manager.isBluetoothScoOn = false
+                        manager.isSpeakerphoneOn = false
+                    }
+                    AudioRouteMode.AUTO -> {
+                        manager.isSpeakerphoneOn = false
+                    }
+                }
             }
         }
     }
@@ -410,14 +499,14 @@ class VoiceCallEngine(
         runCatching {
             if (AcousticEchoCanceler.isAvailable()) {
                 echoCanceler = AcousticEchoCanceler.create(record.audioSessionId)?.apply {
-                    enabled = true
+                    enabled = echoCancelerEnabled
                 }
             }
         }
         runCatching {
             if (NoiseSuppressor.isAvailable()) {
                 noiseSuppressor = NoiseSuppressor.create(record.audioSessionId)?.apply {
-                    enabled = true
+                    enabled = noiseSuppressionEnabled
                 }
             }
         }

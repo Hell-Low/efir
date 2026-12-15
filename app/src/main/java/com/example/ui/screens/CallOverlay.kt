@@ -37,14 +37,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.NoiseAware
 import androidx.compose.material.icons.filled.PhoneInTalk
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.FilledIconButton
@@ -54,6 +59,8 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import com.example.model.AudioRouteMode
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -93,7 +100,10 @@ fun CallOverlay(
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
     onToggleCamera: () -> Unit,
-    onSendVideoFrame: (ByteArray) -> Unit
+    onSendVideoFrame: (ByteArray) -> Unit,
+    onCycleAudioRoute: () -> Unit = onToggleSpeaker,
+    onToggleNoiseSuppression: () -> Unit = {},
+    onToggleEchoCanceler: () -> Unit = {}
 ) {
     if (callState is CallState.Idle) return
 
@@ -460,57 +470,154 @@ fun CallOverlay(
                         )
                     }
                 } else {
-                    val isMuted = (callState as? CallState.Connected)?.isMuted == true
-                    val isSpeakerOn = (callState as? CallState.Connected)?.isSpeakerOn == true
+                    val connected = callState as? CallState.Connected
+                    val isMuted = connected?.isMuted == true
+                    val audioRoute = connected?.audioRoute ?: AudioRouteMode.AUTO
+                    val isNsOn = connected?.isNoiseSuppressionEnabled ?: true
+                    val isAecOn = connected?.isEchoCancelerEnabled ?: true
 
-                    Surface(
-                        shape = RoundedCornerShape(28.dp),
-                        color = if (showVideoSurface) Color.Black.copy(alpha = 0.52f) else Color.Transparent
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (callState is CallState.Connected) {
-                                CallToggleCircle(
-                                    icon = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
-                                    label = if (isMuted) stringResource(R.string.unmute_mic) else stringResource(R.string.mute_mic),
-                                    active = isMuted,
-                                    onClick = onToggleMute,
-                                    testTag = "mute_call_button"
+                        if (connected != null) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CallDspChip(
+                                    icon = Icons.Default.NoiseAware,
+                                    label = stringResource(R.string.call_ns_label),
+                                    active = isNsOn,
+                                    onClick = onToggleNoiseSuppression,
+                                    testTag = "ns_call_toggle"
                                 )
-                                CallToggleCircle(
-                                    icon = if (isCameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
-                                    label = if (isCameraOn) stringResource(R.string.camera_on_label) else stringResource(R.string.camera_off_label),
-                                    active = isCameraOn,
-                                    onClick = onToggleCamera,
-                                    testTag = "camera_call_button"
+                                CallDspChip(
+                                    icon = Icons.Default.RecordVoiceOver,
+                                    label = stringResource(R.string.call_aec_label),
+                                    active = isAecOn,
+                                    onClick = onToggleEchoCanceler,
+                                    testTag = "aec_call_toggle"
                                 )
                             }
-                            CallActionCircle(
-                                icon = Icons.Default.CallEnd,
-                                label = stringResource(R.string.end_call),
-                                containerColor = MaterialTheme.colorScheme.error,
-                                contentColor = Color.White,
-                                onClick = onEndCall,
-                                testTag = "end_call_button"
-                            )
-                            if (callState is CallState.Connected) {
-                                CallToggleCircle(
-                                    icon = Icons.AutoMirrored.Filled.VolumeUp,
-                                    label = if (isSpeakerOn) stringResource(R.string.speaker_on) else stringResource(R.string.speaker_off),
-                                    active = isSpeakerOn,
-                                    onClick = onToggleSpeaker,
-                                    testTag = "speaker_call_button"
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(28.dp),
+                            color = if (showVideoSurface) Color.Black.copy(alpha = 0.52f) else Color.Transparent
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (connected != null) {
+                                    CallToggleCircle(
+                                        icon = if (isMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                                        label = if (isMuted) stringResource(R.string.unmute_mic) else stringResource(R.string.mute_mic),
+                                        active = isMuted,
+                                        onClick = onToggleMute,
+                                        testTag = "mute_call_button"
+                                    )
+                                    CallToggleCircle(
+                                        icon = if (isCameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                                        label = if (isCameraOn) stringResource(R.string.camera_on_label) else stringResource(R.string.camera_off_label),
+                                        active = isCameraOn,
+                                        onClick = onToggleCamera,
+                                        testTag = "camera_call_button"
+                                    )
+                                }
+                                CallActionCircle(
+                                    icon = Icons.Default.CallEnd,
+                                    label = stringResource(R.string.end_call),
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = Color.White,
+                                    onClick = onEndCall,
+                                    testTag = "end_call_button"
                                 )
+                                if (connected != null) {
+                                    val (routeIcon, routeLabel, routeActive) = when (audioRoute) {
+                                        AudioRouteMode.BLUETOOTH -> Triple(
+                                            Icons.Default.BluetoothAudio,
+                                            stringResource(R.string.call_route_bluetooth),
+                                            true
+                                        )
+                                        AudioRouteMode.SPEAKER -> Triple(
+                                            Icons.AutoMirrored.Filled.VolumeUp,
+                                            stringResource(R.string.speaker_on),
+                                            true
+                                        )
+                                        AudioRouteMode.EARPIECE -> Triple(
+                                            Icons.Default.PhoneInTalk,
+                                            stringResource(R.string.speaker_off),
+                                            false
+                                        )
+                                        AudioRouteMode.AUTO -> Triple(
+                                            Icons.AutoMirrored.Filled.VolumeUp,
+                                            stringResource(R.string.call_route_auto),
+                                            false
+                                        )
+                                    }
+                                    CallToggleCircle(
+                                        icon = routeIcon,
+                                        label = routeLabel,
+                                        active = routeActive,
+                                        onClick = onCycleAudioRoute,
+                                        testTag = "speaker_call_button"
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CallDspChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = if (active) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+        },
+        border = BorderStroke(
+            1.dp,
+            if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+        ),
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .minimumInteractiveComponentSize()
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

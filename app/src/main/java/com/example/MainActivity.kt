@@ -63,6 +63,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
@@ -74,14 +77,20 @@ import com.example.model.CallState
 import com.example.model.ChatMessage
 import com.example.p2p.EtherNodeForegroundService
 import com.example.p2p.EtherNotificationHelper
+import com.example.p2p.MediaSaveResult
+import com.example.p2p.MediaStorageHelper
 import com.example.ui.EtherViewModel
 import com.example.ui.screens.CallOverlay
 import com.example.ui.screens.ChangelogDialog
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.ChatsTabScreen
 import com.example.ui.screens.ConnectByCodeDialog
+import com.example.ui.screens.DebugMenuDialog
+import com.example.ui.screens.EtherAppLockScreen
 import com.example.ui.screens.GitHubUpdateDialog
+import com.example.ui.screens.MeshRoutesDialog
 import com.example.ui.screens.PeersScreen
+import com.example.ui.screens.PrivacyAndBackupDialog
 import com.example.ui.screens.QrScannerDialog
 import com.example.ui.screens.QrShareDialog
 import com.example.ui.theme.EtherTheme
@@ -155,6 +164,13 @@ fun EtherApp(
     val isWifiDirectScanning by viewModel.isWifiDirectScanning.collectAsStateWithLifecycle()
     val isBackgroundServiceRunning by viewModel.isBackgroundServiceRunning.collectAsStateWithLifecycle()
     val messagesByPeer by viewModel.messagesByPeer.collectAsStateWithLifecycle()
+    val pinnedConversations by viewModel.pinnedConversations.collectAsStateWithLifecycle()
+    val pinnedMessagesByConv by viewModel.pinnedMessagesByConv.collectAsStateWithLifecycle()
+    val disappearingTtlByConv by viewModel.disappearingTtlByConv.collectAsStateWithLifecycle()
+    val pendingOutboundCount by viewModel.pendingOutboundCount.collectAsStateWithLifecycle()
+    val isAppLockEnabled by viewModel.isAppLockEnabled.collectAsStateWithLifecycle()
+    val isBiometricLockEnabled by viewModel.isBiometricLockEnabled.collectAsStateWithLifecycle()
+    val isAppUnlocked by viewModel.isAppUnlocked.collectAsStateWithLifecycle()
     val callState by viewModel.callState.collectAsStateWithLifecycle()
     val remoteVideoFrame by viewModel.remoteVideoFrame.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
@@ -163,6 +179,9 @@ fun EtherApp(
     var showGlobalConnectDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showChangelogDialog by remember { mutableStateOf(false) }
+    var showPrivacyDialog by remember { mutableStateOf(false) }
+    var showMeshRoutesDialog by remember { mutableStateOf(false) }
+    var showDebugMenuDialog by remember { mutableStateOf(false) }
     var qrSharePayload by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
 
@@ -181,8 +200,88 @@ fun EtherApp(
     var showInstallPermissionDialog by remember { mutableStateOf(false) }
     var installLaunchTimestampMs by remember { mutableLongStateOf(0L) }
 
+    var pendingBackupPassword by remember { mutableStateOf("") }
+    var skipNextBackgroundLock by remember { mutableStateOf(false) }
+    var isBatteryOptimizationIgnored by remember { mutableStateOf(viewModel.isBatteryOptimizationIgnored()) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    isBatteryOptimizationIgnored = viewModel.isBatteryOptimizationIgnored()
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    if (skipNextBackgroundLock) {
+                        skipNextBackgroundLock = false
+                    } else {
+                        viewModel.lockAppIfEnabled()
+                    }
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val vpnPermissionDeniedText = stringResource(R.string.vpn_permission_denied)
     val apkCleanedToastText = stringResource(R.string.updates_apk_cleaned)
+
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val pwd = pendingBackupPassword
+        pendingBackupPassword = ""
+        if (uri != null && pwd.isNotBlank()) {
+            viewModel.exportEncryptedBackupToUri(uri, pwd) { res ->
+                uiScope.launch {
+                    snackbarHostState.showSnackbar(
+                        if (res.isSuccess) "Резервная копия сохранена"
+                        else res.exceptionOrNull()?.localizedMessage ?: "Ошибка экспорта"
+                    )
+                }
+            }
+        }
+    }
+
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val pwd = pendingBackupPassword
+        pendingBackupPassword = ""
+        if (uri != null && pwd.isNotBlank()) {
+            viewModel.importEncryptedBackupFromUri(uri, pwd) { res ->
+                uiScope.launch {
+                    snackbarHostState.showSnackbar(
+                        res.fold(
+                            onSuccess = { count -> "Восстановлено сообщений: $count" },
+                            onFailure = { err -> err.localizedMessage ?: "Ошибка восстановления" }
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun openBatteryOptimizationSettings() {
+        skipNextBackgroundLock = true
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        }
+        runCatching {
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.onFailure {
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
+    }
 
     val vpnConsentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -574,7 +673,11 @@ fun EtherApp(
                                         onOpenUpdateDialog = { showUpdateDialog = true },
                                         onDownloadUpdate = { release -> viewModel.startApkDownload(release) },
                                         onCancelUpdateDownload = viewModel::cancelApkDownload,
-                                        onDismissUpdateBanner = viewModel::dismissUpdateBanner
+                                        onDismissUpdateBanner = viewModel::dismissUpdateBanner,
+                                        pinnedConversations = pinnedConversations,
+                                        pendingOutboundCount = pendingOutboundCount,
+                                        onTogglePinConversation = viewModel::togglePinConversation,
+                                        onClearChat = viewModel::clearConversationHistory
                                     )
 
                                     MainTab.NETWORK -> PeersScreen(
@@ -626,7 +729,13 @@ fun EtherApp(
                                             uiScope.launch {
                                                 snackbarHostState.showSnackbar(message)
                                             }
-                                        }
+                                        },
+                                        isBatteryOptimizationIgnored = isBatteryOptimizationIgnored,
+                                        pendingOutboundCount = pendingOutboundCount,
+                                        onOpenPrivacySettings = { showPrivacyDialog = true },
+                                        onOpenMeshRoutes = { showMeshRoutesDialog = true },
+                                        onOpenBatterySettings = ::openBatteryOptimizationSettings,
+                                        onOpenDebugMenu = { showDebugMenuDialog = true }
                                     )
                                 }
                             }
@@ -710,6 +819,10 @@ fun EtherApp(
                                     onDownloadUpdate = { release -> viewModel.startApkDownload(release) },
                                     onCancelUpdateDownload = viewModel::cancelApkDownload,
                                     onDismissUpdateBanner = viewModel::dismissUpdateBanner,
+                                    pinnedConversations = pinnedConversations,
+                                    pendingOutboundCount = pendingOutboundCount,
+                                    onTogglePinConversation = viewModel::togglePinConversation,
+                                    onClearChat = viewModel::clearConversationHistory,
                                     contentPadding = tabContentPadding
                                 )
 
@@ -763,6 +876,12 @@ fun EtherApp(
                                             snackbarHostState.showSnackbar(message)
                                         }
                                     },
+                                    isBatteryOptimizationIgnored = isBatteryOptimizationIgnored,
+                                    pendingOutboundCount = pendingOutboundCount,
+                                    onOpenPrivacySettings = { showPrivacyDialog = true },
+                                    onOpenMeshRoutes = { showMeshRoutesDialog = true },
+                                    onOpenBatterySettings = ::openBatteryOptimizationSettings,
+                                    onOpenDebugMenu = { showDebugMenuDialog = true },
                                     contentPadding = tabContentPadding
                                 )
                             }
@@ -780,6 +899,7 @@ fun EtherApp(
                 val group = groups.firstOrNull { it.conversationId == peerId }
                 val peer = if (group == null) peers.firstOrNull { it.id == peerId } else null
                 val messages = messagesByPeer[peerId].orEmpty()
+                var pendingMediaReplyTo by remember { mutableStateOf<ChatMessage?>(null) }
 
                 LaunchedEffect(peerId, messages.size) {
                     viewModel.markPeerRead(peerId)
@@ -788,38 +908,110 @@ fun EtherApp(
                 val mediaPickerLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.PickVisualMedia()
                 ) { uri ->
+                    val replyTarget = pendingMediaReplyTo
+                    pendingMediaReplyTo = null
                     if (uri != null) {
-                        viewModel.sendMediaMessage(peerId, uri, forceDocumentMode = false)
+                        viewModel.sendMediaMessage(
+                            conversationId = peerId,
+                            uri = uri,
+                            forceDocumentMode = false,
+                            replyTo = replyTarget
+                        )
                     }
                 }
 
                 val documentPickerLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.OpenDocument()
                 ) { uri ->
+                    val replyTarget = pendingMediaReplyTo
+                    pendingMediaReplyTo = null
                     if (uri != null) {
-                        viewModel.sendMediaMessage(peerId, uri, forceDocumentMode = true)
+                        viewModel.sendMediaMessage(
+                            conversationId = peerId,
+                            uri = uri,
+                            forceDocumentMode = true,
+                            replyTo = replyTarget
+                        )
                     }
                 }
 
                 ChatScreen(
+                    localNodeId = localNode.nodeId,
                     peer = peer,
                     group = group,
                     messages = messages,
+                    pinnedMessageId = pinnedMessagesByConv[peerId],
+                    disappearingTtlSeconds = disappearingTtlByConv[peerId] ?: 0L,
                     onBack = { navController.popBackStack() },
-                    onSendMessage = { text -> viewModel.sendTextMessage(peerId, text) },
-                    onPickMedia = {
+                    onSendMessage = { text, replyTo ->
+                        viewModel.sendTextMessage(peerId, text, replyTo)
+                    },
+                    onEditMessage = { msgId, newText ->
+                        viewModel.editTextMessage(peerId, msgId, newText)
+                    },
+                    onDeleteMessage = { msgId ->
+                        viewModel.deleteMessage(peerId, msgId)
+                    },
+                    onToggleReaction = { msgId, emoji ->
+                        viewModel.toggleReaction(peerId, msgId, emoji)
+                    },
+                    onTogglePinMessage = { msgId ->
+                        viewModel.togglePinMessage(peerId, msgId)
+                    },
+                    onSetDisappearingTimer = { ttl ->
+                        viewModel.setDisappearingTimer(peerId, ttl)
+                    },
+                    onClearChat = {
+                        viewModel.clearConversationHistory(peerId)
+                    },
+                    onPickMedia = { replyTo ->
+                        pendingMediaReplyTo = replyTo
+                        skipNextBackgroundLock = true
                         mediaPickerLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                         )
                     },
-                    onPickDocument = {
+                    onPickDocument = { replyTo ->
+                        pendingMediaReplyTo = replyTo
+                        skipNextBackgroundLock = true
                         documentPickerLauncher.launch(arrayOf("*/*"))
                     },
-                    onSendVoiceNote = { file, durationMs ->
-                        viewModel.sendVoiceMessage(peerId, file, durationMs)
+                    onSendVoiceNote = { file, durationMs, replyTo ->
+                        viewModel.sendVoiceMessage(peerId, file, durationMs, replyTo)
                     },
                     onRequestMicPermission = ::runWithMicPermission,
-                    onOpenFile = { message -> openReceivedFile(context, message) },
+                    onOpenFile = { message ->
+                        skipNextBackgroundLock = true
+                        openReceivedFile(context, message)
+                    },
+                    onSaveMedia = { message ->
+                        uiScope.launch {
+                            when (val res = MediaStorageHelper.saveMessageMediaToDevice(context, message)) {
+                                is MediaSaveResult.SavedToGallery -> {
+                                    snackbarHostState.showSnackbar("Сохранено в ${res.displayLabel}")
+                                }
+                                is MediaSaveResult.RequiresShareFallback -> {
+                                    skipNextBackgroundLock = true
+                                    runCatching {
+                                        val contentUri = FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            res.file
+                                        )
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = res.mimeType
+                                            putExtra(Intent.EXTRA_STREAM, contentUri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(shareIntent, "Сохранить файл"))
+                                    }
+                                }
+                                is MediaSaveResult.Failed -> {
+                                    snackbarHostState.showSnackbar(res.reason)
+                                }
+                            }
+                        }
+                    },
                     onTypingChanged = { typing -> viewModel.sendTyping(peerId, typing) },
                     onStartVoiceCall = {
                         runWithMicPermission {
@@ -864,14 +1056,153 @@ fun EtherApp(
                     viewModel.toggleCallCamera()
                 }
             },
-            onSendVideoFrame = viewModel::sendVideoFrameJpeg
+            onSendVideoFrame = viewModel::sendVideoFrameJpeg,
+            onCycleAudioRoute = viewModel::cycleAudioRoute,
+            onToggleNoiseSuppression = viewModel::toggleNoiseSuppression,
+            onToggleEchoCanceler = viewModel::toggleEchoCanceler
         )
+
+        if (isAppLockEnabled && !isAppUnlocked) {
+            EtherAppLockScreen(
+                isBiometricEnabled = isBiometricLockEnabled,
+                onVerifyPin = viewModel::verifyAppLockPin,
+                onBiometricSuccess = viewModel::unlockByBiometric
+            )
+        }
 
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 84.dp)
+        )
+    }
+
+    if (showPrivacyDialog) {
+        PrivacyAndBackupDialog(
+            isAppLockEnabled = isAppLockEnabled,
+            isBiometricEnabled = isBiometricLockEnabled,
+            isBatteryOptimizationIgnored = isBatteryOptimizationIgnored,
+            onSetPin = { pin ->
+                viewModel.setAppLockPin(pin)
+                uiScope.launch { snackbarHostState.showSnackbar("ПИН-код защиты установлен") }
+            },
+            onDisablePin = {
+                viewModel.disableAppLock()
+                uiScope.launch { snackbarHostState.showSnackbar("Блокировка входа отключена") }
+            },
+            onToggleBiometric = viewModel::setBiometricLockEnabled,
+            onRequestExportBackup = { pwd ->
+                pendingBackupPassword = pwd
+                skipNextBackgroundLock = true
+                backupExportLauncher.launch("ether-backup-${System.currentTimeMillis() / 1000L}.efbk")
+            },
+            onRequestImportBackup = { pwd ->
+                pendingBackupPassword = pwd
+                skipNextBackgroundLock = true
+                backupImportLauncher.launch(arrayOf("*/*"))
+            },
+            onOpenBatterySettings = ::openBatteryOptimizationSettings,
+            onDismiss = { showPrivacyDialog = false }
+        )
+    }
+
+    if (showMeshRoutesDialog) {
+        MeshRoutesDialog(
+            localNode = localNode,
+            meshVpnState = meshVpnState,
+            peers = peers,
+            pendingOutboundCount = pendingOutboundCount,
+            onPingPeer = viewModel::pingPeer,
+            onRescanPeers = viewModel::rescanPeers,
+            onDismiss = { showMeshRoutesDialog = false }
+        )
+    }
+
+    if (showDebugMenuDialog) {
+        val totalMessagesCount = remember(messagesByPeer) {
+            messagesByPeer.values.sumOf { it.size }
+        }
+        val cacheStats = remember(showDebugMenuDialog, updateState.downloadedApkPath) {
+            viewModel.getApkCacheStats()
+        }
+        DebugMenuDialog(
+            localNode = localNode,
+            meshVpnState = meshVpnState,
+            peersCount = peers.size,
+            groupsCount = groups.size,
+            messagesCount = totalMessagesCount,
+            pendingOutboundCount = pendingOutboundCount,
+            isAppLockEnabled = isAppLockEnabled,
+            isBiometricEnabled = isBiometricLockEnabled,
+            isBatteryOptimizationIgnored = isBatteryOptimizationIgnored,
+            callState = callState,
+            updateState = updateState,
+            apkCacheStats = cacheStats,
+            onSpawnTestPeer = {
+                viewModel.debugSpawnOrGetTestPeer(online = true, hops = 1)
+            },
+            onCycleTestPeerState = {
+                val updated = viewModel.debugCycleTestPeerState()
+                uiScope.launch {
+                    snackbarHostState.showSnackbar("Лаб-Узел: ${updated.connectionState} (${updated.hops}х)")
+                }
+            },
+            onSimulateTextMsg = {
+                viewModel.debugSimulateIncomingMessage(
+                    text = "Тестовое входящее сообщение #${(System.currentTimeMillis() / 1000L) % 1000}"
+                )
+            },
+            onSimulateReplyMsg = {
+                viewModel.debugSimulateIncomingMessage(
+                    text = "Тестовый ответ с цитатой",
+                    withReply = true
+                )
+            },
+            onSimulateTtlMsg = {
+                viewModel.debugSimulateIncomingMessage(
+                    text = "Исчезнет через 30 секунд",
+                    ttlSeconds = 30L
+                )
+            },
+            onSimulateReactionMsg = {
+                viewModel.debugSimulateIncomingMessage(
+                    text = "Сообщение с реакцией",
+                    emojiReaction = "🔥"
+                )
+            },
+            onFlushPendingQueue = viewModel::debugFlushPendingQueue,
+            onClearPendingQueue = viewModel::debugClearPendingQueue,
+            onForcePurgeExpired = viewModel::debugForcePurgeExpired,
+            onSimulateIncomingAudioCall = {
+                showDebugMenuDialog = false
+                viewModel.debugSimulateIncomingCall(isVideo = false)
+            },
+            onSimulateIncomingVideoCall = {
+                showDebugMenuDialog = false
+                viewModel.debugSimulateIncomingCall(isVideo = true)
+            },
+            onSimulateConnectedAudioCall = {
+                showDebugMenuDialog = false
+                viewModel.debugSimulateConnectedCall(isVideo = false)
+            },
+            onSimulateConnectedVideoCall = {
+                showDebugMenuDialog = false
+                viewModel.debugSimulateConnectedCall(isVideo = true)
+            },
+            onEndCall = viewModel::endActiveCall,
+            onSimulateUpdate = viewModel::debugSimulateAvailableUpdate,
+            onResetSimulatedUpdate = viewModel::debugResetSimulatedUpdate,
+            onClearApkCache = viewModel::cleanupDownloadedApkCache,
+            onOpenTestChat = {
+                val testPeer = viewModel.debugSpawnOrGetTestPeer(online = true, hops = 1)
+                showDebugMenuDialog = false
+                viewModel.openChatWithPeer(testPeer.id)
+                navController.navigate("chat/${Uri.encode(testPeer.id)}") {
+                    launchSingleTop = true
+                }
+            },
+            onDismiss = { showDebugMenuDialog = false }
         )
     }
 

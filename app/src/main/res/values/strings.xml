@@ -156,4 +156,88 @@
     <string name="updates_install_permission_needed">Разрешите установку обновлений из «Эфира»</string>
     <string name="updates_install_permission_desc">Для автоматической установки обновлений внутри приложения включите тумблер «Установка неизвестных приложений» для «Эфира» в настройках, затем вернитесь назад.</string>
     <string name="updates_open_settings">Настройки</string>
+
+    <!-- Улучшения чата (ответы, реакции, поиск, закрепление, автоудаление) -->
+    <string name="chat_menu_cd">Меню чата</string>
+    <string name="chat_search_action">Поиск и фильтры</string>
+    <string name="chat_hide_search">Скрыть поиск</string>
+    <string name="in_chat_search_hint">Поиск по сообщениям…</string>
+    <string name="filter_all">Все</string>
+    <string name="filter_media">Медиа</string>
+    <string name="filter_voice">Голосовые</string>
+    <string name="filter_files">Файлы</string>
+    <string name="pinned_message_title">Закреплённое сообщение</string>
+    <string name="pin_message_action">Закрепить сообщение</string>
+    <string name="unpin_message_action">Открепить</string>
+    <string name="pin_chat_action">Закрепить чат</string>
+    <string name="unpin_chat_action">Открепить чат</string>
+    <string name="pinned_chat_cd">Закреплённый чат</string>
+    <string name="clear_chat_history_action">Очистить историю</string>
+    <string name="clear_chat_confirm_title">Очистить переписку?</string>
+    <string name="clear_chat_confirm_desc">Локальная история сообщений и вложений в этом чате на вашем устройстве будет удалена.</string>
+    <string name="message_actions_title">Действия с сообщением</string>
+    <string name="reply_action">Ответить</string>
+    <string name="copy_action">Скопировать</string>
+    <string name="edit_message_action">Редактировать</string>
+    <string name="delete_action">Удалить</string>
+    <string name="editing_message_banner">Редактирование</string>
+    <string name="reply_self_label">Себе</string>
+    <string name="replying_to_label">Ответ для %1$s</string>
+    <string name="edited_badge_label">изменено</string>
+    <string name="media_save_to_gallery_cd">Сохранить в галерею</string>
+    <string name="disappearing_timer_menu">Таймер удаления</string>
+    <string name="disappearing_timer_title">Исчезающие сообщения</string>
+    <string name="disappearing_timer_desc">Новые сообщения в этом чате будут автоматически удаляться на обоих устройствах после истечения таймера.</string>
+    <string name="ttl_off">Выключено</string>
+    <string name="ttl_30s">30 секунд</string>
+    <string name="ttl_5m">5 минут</string>
+    <string name="ttl_1h">1 час</string>
+    <string name="ttl_24h">24 часа</string>
+
+    <!-- Маршруты меш-сети и статус батареи -->
+    <string name="mesh_routes_button">Маршруты</string>
+    <string name="mesh_routes_title">Маршруты меш-сети</string>
+    <string name="mesh_routes_queued">В очереди: %1$d</string>
+    <string name="mesh_routes_empty">Нет активных или сохранённых узлов. Нажмите «Обновить поиск».</string>
+    <string name="mesh_route_relay">Через реле: %1$s</string>
+    <string name="mesh_route_vpn_udp">Mesh-VPN UDP</string>
+    <string name="mesh_route_direct_tcp">Прямой TCP</string>
+    <string name="mesh_ping_action">Пинг</string>
+    <string name="battery_doze_title">Энергосбережение (Doze)</string>
+    <string name="battery_doze_exempt">Оптимизация отключена — фон стабилен</string>
+    <string name="battery_doze_restricted">Система может усыплять фоновый узел</string>
+    <string name="battery_doze_tap_to_configure">Нажмите для настройки</string>
+    <string name="battery_doze_open_settings">Открыть настройки</string>
+
+    <!-- Звонки: маршрутизация звука и DSP -->
+    <string name="call_ns_label">Шумоподав.</string>
+    <string name="call_aec_label">Эхоподав.</string>
+    <string name="call_route_bluetooth">Bluetooth</string>
+    <string name="call_route_auto">Динамик</string>
+
+    <!-- Блокировка приложения и шифрованный бэкап -->
+    <string name="privacy_security_title">Приватность и резервная копия</string>
+    <string name="app_lock_screen_title">Вход в «Эфир»</string>
+    <string name="app_lock_screen_subtitle">Введите 4-значный PIN-код для доступа к чатам</string>
+    <string name="app_lock_wrong_pin">Неверный PIN-код, попробуйте ещё раз</string>
+    <string name="app_lock_biometric_title">Разблокировка «Эфира»</string>
+    <string name="app_lock_biometric_subtitle">Подтвердите отпечаток пальца или лицо</string>
+    <string name="app_lock_enter_pin_button">Ввести PIN-код</string>
+    <string name="app_lock_setting_title">Блокировка PIN-кодом</string>
+    <string name="app_lock_enabled_desc">Включена · приложение блокируется при сворачивании</string>
+    <string name="app_lock_disabled_desc">Выключена · доступ к чатам без PIN-кода</string>
+    <string name="app_lock_set_pin">Установить PIN</string>
+    <string name="app_lock_change_pin">Сменить PIN</string>
+    <string name="app_lock_new_pin_hint">Новый PIN (4 цифры)</string>
+    <string name="app_lock_confirm_pin_hint">Повторите PIN</string>
+    <string name="app_lock_pin_length_error">PIN должен состоять ровно из 4 цифр</string>
+    <string name="app_lock_pin_mismatch_error">PIN-коды не совпадают</string>
+    <string name="app_lock_disable_action">Отключить</string>
+    <string name="app_lock_biometric_toggle">Разблокировка по биометрии</string>
+    <string name="backup_section_title">Шифрованный локальный бэкап (.efbk)</string>
+    <string name="backup_section_desc">Экспорт или восстановление всех чатов и узлов в зашифрованный файл AES-256-GCM с защитой паролем.</string>
+    <string name="backup_password_hint">Пароль для архива</string>
+    <string name="backup_password_required">Введите пароль (минимум 4 символа)</string>
+    <string name="backup_export_action">Экспорт</string>
+    <string name="backup_import_action">Импорт</string>
 </resources>
