@@ -26,17 +26,32 @@ object NodeCodeCodec {
 
     private fun encodeRaw(ipv4: String, port: Int): String {
         if (port !in 1..65535) return ""
-        val parts = ipv4.trim().split(".")
-        if (parts.size != 4) return ""
-        val bytes = parts.map { it.toIntOrNull() ?: return "" }
-        if (bytes.any { it !in 0..255 }) return ""
+        val trimmed = ipv4.trim()
+        var octetIdx = 0
+        var currentVal = 0
+        var hasDigits = false
+        var ipPacked = 0L
 
-        val packed = ((bytes[0].toLong() shl 40)
-            or (bytes[1].toLong() shl 32)
-            or (bytes[2].toLong() shl 24)
-            or (bytes[3].toLong() shl 16)
-            or port.toLong())
+        for (i in trimmed.indices) {
+            val ch = trimmed[i]
+            if (ch == '.') {
+                if (!hasDigits || octetIdx >= 3 || currentVal > 255) return ""
+                ipPacked = (ipPacked shl 8) or currentVal.toLong()
+                octetIdx++
+                currentVal = 0
+                hasDigits = false
+            } else if (ch in '0'..'9') {
+                currentVal = currentVal * 10 + (ch - '0')
+                if (currentVal > 255) return ""
+                hasDigits = true
+            } else {
+                return ""
+            }
+        }
+        if (!hasDigits || octetIdx != 3 || currentVal > 255) return ""
+        ipPacked = (ipPacked shl 8) or currentVal.toLong()
 
+        val packed = (ipPacked shl 16) or port.toLong()
         val raw = packed.toString(36).uppercase().padStart(CODE_LENGTH, '0')
         return "${raw.substring(0, 5)}-${raw.substring(5, 10)}"
     }

@@ -48,6 +48,7 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -83,6 +84,8 @@ import com.example.model.GroupRoom
 import com.example.model.MessageMediaType
 import com.example.model.PeerConnectionState
 import com.example.model.PeerNode
+import com.example.update.GitHubReleaseInfo
+import com.example.update.GitHubUpdateChecker
 import com.example.update.GitHubUpdateState
 
 internal data class ChatThreadItem(
@@ -123,7 +126,8 @@ fun ChatsTabScreen(
     onGoToNetworkTab: () -> Unit,
     onOpenChangelog: () -> Unit,
     onOpenUpdateDialog: () -> Unit,
-    onDownloadUpdate: (String) -> Unit,
+    onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
+    onCancelUpdateDownload: () -> Unit = {},
     onDismissUpdateBanner: () -> Unit,
     contentPadding: PaddingValues = PaddingValues(0.dp)
 ) {
@@ -267,8 +271,11 @@ fun ChatsTabScreen(
                 if (update != null && !updateState.isDismissed) {
                     item(key = "update_banner") {
                         GitHubUpdateBanner(
+                            updateState = updateState,
                             versionLabel = update.displayVersion,
-                            onDownload = { onDownloadUpdate(update.apkDownloadUrl) },
+                            onDownload = { onDownloadUpdate(update) },
+                            onCancelDownload = onCancelUpdateDownload,
+                            onOpenDetails = onOpenUpdateDialog,
                             onDismiss = onDismissUpdateBanner
                         )
                     }
@@ -900,10 +907,14 @@ private fun EmptySearchCard(onReset: () -> Unit) {
 
 @Composable
 fun GitHubUpdateBanner(
+    updateState: GitHubUpdateState,
     versionLabel: String,
     onDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onOpenDetails: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val hasDownloadedApk = !updateState.downloadedApkPath.isNullOrBlank()
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
@@ -912,49 +923,112 @@ fun GitHubUpdateBanner(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .clickable(onClick = onOpenDetails)
             .testTag("github_update_banner")
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = Icons.Default.SystemUpdate,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.updates_available_banner),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                Text(
-                    text = versionLabel,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                )
-            }
-            FilledTonalButton(
-                onClick = onDownload,
-                modifier = Modifier.minimumInteractiveComponentSize()
-            ) {
-                Text(stringResource(R.string.updates_download_apk))
-            }
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("dismiss_update_banner_button")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = stringResource(R.string.dismiss_banner_cd),
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                    imageVector = Icons.Default.SystemUpdate,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
                 )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (updateState.isDownloading) {
+                            stringResource(R.string.updates_downloading_label)
+                        } else {
+                            stringResource(R.string.updates_available_banner)
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    val subtitleText = if (updateState.isDownloading) {
+                        val pct = ((updateState.downloadProgress ?: 0f) * 100f).toInt().coerceIn(0, 100)
+                        val bytesLabel = GitHubUpdateChecker.formatApkBytesLabel(
+                            updateState.downloadedBytes,
+                            updateState.totalBytes
+                        )
+                        if (updateState.downloadProgress != null) {
+                            stringResource(R.string.updates_downloading_percent, pct, bytesLabel)
+                        } else {
+                            bytesLabel
+                        }
+                    } else {
+                        versionLabel
+                    }
+                    Text(
+                        text = subtitleText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (updateState.isDownloading) {
+                    TextButton(
+                        onClick = onCancelDownload,
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Text(stringResource(R.string.updates_cancel_download))
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onDownload,
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Text(
+                            text = if (hasDownloadedApk) {
+                                stringResource(R.string.updates_install_now)
+                            } else {
+                                stringResource(R.string.updates_download_and_install)
+                            }
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("dismiss_update_banner_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = stringResource(R.string.dismiss_banner_cd),
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                        )
+                    }
+                }
+            }
+            if (updateState.isDownloading) {
+                val progress = updateState.downloadProgress
+                if (progress != null) {
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(end = 8.dp)
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(end = 8.dp)
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                }
             }
         }
     }

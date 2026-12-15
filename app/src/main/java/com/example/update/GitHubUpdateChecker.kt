@@ -5,9 +5,15 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
 import com.example.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -50,13 +56,24 @@ data class GitHubUpdateState(
     val availableUpdate: GitHubReleaseInfo? = null,
     val upToDateChecked: Boolean = false,
     val errorMessage: String? = null,
-    val isDismissed: Boolean = false
+    val isDismissed: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadProgress: Float? = null,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = -1L,
+    val downloadedApkPath: String? = null,
+    val downloadError: String? = null
 )
 
 sealed interface UpdateCheckResult {
     data class UpdateAvailable(val release: GitHubReleaseInfo) : UpdateCheckResult
     data object UpToDate : UpdateCheckResult
     data class Failed(val reason: String) : UpdateCheckResult
+}
+
+sealed interface ApkDownloadResult {
+    data class Success(val apkFile: File) : ApkDownloadResult
+    data class Failed(val reason: String) : ApkDownloadResult
 }
 
 object GitHubUpdateChecker {
@@ -148,6 +165,145 @@ object GitHubUpdateChecker {
             UpdateCheckResult.UpdateAvailable(remote)
         } else {
             UpdateCheckResult.UpToDate
+        }
+    }
+
+    fun getUpdatesCacheDir(context: Context): File {
+        return File(context.cacheDir, "apk_updates")
+    }
+
+    fun cleanupDownloadedApks(context: Context): Int {
+        val dir = getUpdatesCacheDir(context)
+        if (!dir.exists()) return 0
+        var deleted = 0
+        dir.listFiles()?.forEach { file ->
+            if (file.isFile && runCatching { file.delete() }.getOrDefault(false)) {
+                deleted++
+            }
+        }
+        return deleted
+    }
+
+    internal fun sanitizeApkFileName(rawName: String): String {
+        val base = rawName.substringAfterLast('/').substringAfterLast('\\').trim()
+        val safe = base.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val withExt = if (safe.endsWith(".apk", ignoreCase = true)) safe else "$safe.apk"
+        return withExt.takeIf { it.length > 4 } ?: "ether-update.apk"
+    }
+
+    internal fun formatBytesShort(bytes: Long): String {
+        if (bytes < 0L) return "—"
+        return when {
+            bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f МБ", bytes / (1024f * 1024f))
+            bytes >= 1024L -> "${bytes / 1024L} КБ"
+            else -> "$bytes Б"
+        }
+    }
+
+    internal fun formatApkBytesLabel(downloaded: Long, total: Long): String {
+        return if (total > 0L) {
+            "${formatBytesShort(downloaded)} / ${formatBytesShort(total)}"
+        } else {
+            formatBytesShort(downloaded)
+        }
+    }
+
+    suspend fun downloadApk(
+        context: Context,
+        downloadUrl: String,
+        assetName: String,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+    ): ApkDownloadResult = withContext(Dispatchers.IO) {
+        val dir = getUpdatesCacheDir(context)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        cleanupDownloadedApks(context)
+
+        val safeName = sanitizeApkFileName(assetName)
+        val targetFile = File(dir, safeName)
+        val partFile = File(dir, "$safeName.part")
+        if (partFile.exists()) partFile.delete()
+        if (targetFile.exists()) targetFile.delete()
+
+        var conn: HttpURLConnection? = null
+        try {
+            var currentUrl = downloadUrl
+            var redirects = 0
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    setRequestProperty("Accept", "application/octet-stream")
+                    setRequestProperty("User-Agent", "EtherP2P-Android-Updater")
+                }
+                val code = connection.responseCode
+                if (code in setOf(301, 302, 303, 307, 308)) {
+                    val nextLocation = connection.getHeaderField("Location")
+                    connection.disconnect()
+                    if (nextLocation.isNullOrBlank() || redirects >= 5) {
+                        return@withContext ApkDownloadResult.Failed("Некорректный редирект при скачивании (HTTP $code)")
+                    }
+                    currentUrl = URL(URL(currentUrl), nextLocation).toString()
+                    redirects++
+                    continue
+                }
+                conn = connection
+                if (code !in 200..299) {
+                    return@withContext ApkDownloadResult.Failed("Ошибка загрузки APK: HTTP $code")
+                }
+                break
+            }
+
+            val totalBytes = conn.contentLengthLong
+            var downloaded = 0L
+            onProgress(0L, totalBytes)
+
+            BufferedInputStream(conn.inputStream, 16 * 1024).use { input ->
+                FileOutputStream(partFile).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    var lastEmitBytes = 0L
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                        downloaded += read
+                        if (downloaded - lastEmitBytes >= 48 * 1024L || (totalBytes > 0L && downloaded >= totalBytes)) {
+                            lastEmitBytes = downloaded
+                            onProgress(downloaded, totalBytes)
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            if (downloaded <= 0L) {
+                partFile.delete()
+                return@withContext ApkDownloadResult.Failed("Скачан пустой APK-файл")
+            }
+            if (totalBytes > 0L && downloaded < totalBytes) {
+                partFile.delete()
+                return@withContext ApkDownloadResult.Failed("Загрузка оборвалась раньше времени")
+            }
+
+            if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
+            }
+            onProgress(downloaded, if (totalBytes > 0L) totalBytes else downloaded)
+            ApkDownloadResult.Success(targetFile)
+        } catch (ce: CancellationException) {
+            runCatching { partFile.delete() }
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { partFile.delete() }
+            ApkDownloadResult.Failed(t.localizedMessage ?: "Не удалось скачать APK")
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 

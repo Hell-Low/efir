@@ -95,6 +95,7 @@ class P2pNodeEngine(context: Context) {
     private val typingClearJobs = ConcurrentHashMap<String, Job>()
     private val pendingIncomingMedia = ConcurrentHashMap<String, IncomingMediaBuffer>()
     private val failedConnectCooldown = ConcurrentHashMap<String, Long>()
+    private val lastPeerPersistState = ConcurrentHashMap<String, Pair<Long, String>>()
     private val e2eeManager = PeerE2eeManager()
 
     private var serverSocket: ServerSocket? = null
@@ -638,7 +639,11 @@ class P2pNodeEngine(context: Context) {
             }
             if (totalChunks > 1) {
                 val hasActiveTcp = targets.any { sessions[it]?.isActive() == true }
-                delay(if (hasActiveTcp) 4L else 12L)
+                if (hasActiveTcp) {
+                    if (idx % 8 == 7) delay(2L)
+                } else {
+                    delay(8L)
+                }
             }
         }
         if (roomId.isNotBlank()) {
@@ -1319,8 +1324,8 @@ class P2pNodeEngine(context: Context) {
     private fun isPrivateLanIp(host: String): Boolean {
         if (host.isBlank()) return false
         return host.startsWith("192.168.") ||
-            host.startsWith("10.") && !host.startsWith("10.77.") ||
-            Regex("^172\\.(1[6-9]|2\\d|3[01])\\.").containsMatchIn(host)
+            (host.startsWith("10.") && !host.startsWith("10.77.")) ||
+            PRIVATE_172_REGEX.containsMatchIn(host)
     }
 
     private fun broadcastMeshGossip() {
@@ -1449,20 +1454,21 @@ class P2pNodeEngine(context: Context) {
 
     private fun upsertPeer(peer: PeerNode) {
         val existingE2ee = e2eeManager.getSession(peer.id)
+        var mergedPeerForSave: PeerNode? = null
         _peers.update { list ->
             val idx = list.indexOfFirst { it.id == peer.id }
             if (idx >= 0) {
                 val old = list[idx]
-                list.toMutableList().apply {
-                    this[idx] = peer.copy(
-                        unreadCount = old.unreadCount,
-                        isTyping = old.isTyping,
-                        isE2eeActive = peer.isE2eeActive || existingE2ee != null || old.isE2eeActive,
-                        safetyFingerprint = peer.safetyFingerprint.ifBlank {
-                            existingE2ee?.safetyFingerprint ?: old.safetyFingerprint
-                        }
-                    )
-                }
+                val updated = peer.copy(
+                    unreadCount = old.unreadCount,
+                    isTyping = old.isTyping,
+                    isE2eeActive = peer.isE2eeActive || existingE2ee != null || old.isE2eeActive,
+                    safetyFingerprint = peer.safetyFingerprint.ifBlank {
+                        existingE2ee?.safetyFingerprint ?: old.safetyFingerprint
+                    }
+                )
+                mergedPeerForSave = updated
+                list.toMutableList().apply { this[idx] = updated }
             } else {
                 val initialE2ee = peer.copy(
                     isE2eeActive = peer.isE2eeActive || existingE2ee != null,
@@ -1470,11 +1476,19 @@ class P2pNodeEngine(context: Context) {
                         existingE2ee?.safetyFingerprint.orEmpty()
                     }
                 )
+                mergedPeerForSave = initialE2ee
                 list + initialE2ee
             }
         }
-        if (!peer.id.startsWith("direct-")) {
-            scope.launch { repository.savePeer(peer) }
+        val toPersist = mergedPeerForSave
+        if (toPersist != null && !peer.id.startsWith("direct-")) {
+            val sig = "${toPersist.displayName}|${toPersist.host}|${toPersist.tcpPort}|${toPersist.meshIp}"
+            val now = System.currentTimeMillis()
+            val prev = lastPeerPersistState[peer.id]
+            if (prev == null || prev.second != sig || now - prev.first >= PEER_PERSIST_INTERVAL_MS) {
+                lastPeerPersistState[peer.id] = now to sig
+                scope.launch { repository.savePeer(toPersist) }
+            }
         }
     }
 
@@ -1644,7 +1658,12 @@ class P2pNodeEngine(context: Context) {
                 receivedCount++
             }
             if (receivedCount < init.totalChunks) return null
-            val out = java.io.ByteArrayOutputStream()
+            val expectedBytes = init.totalBytes.coerceIn(0L, MediaTransferHelper.MAX_MEDIA_BYTES).toInt()
+            val out = if (expectedBytes > 0) {
+                java.io.ByteArrayOutputStream(expectedBytes)
+            } else {
+                java.io.ByteArrayOutputStream()
+            }
             for (part in chunks) {
                 if (part == null) return null
                 out.write(part)
@@ -1662,6 +1681,8 @@ class P2pNodeEngine(context: Context) {
         private const val CONNECT_TIMEOUT_MS = 4500
         private const val FAILED_CONNECT_COOLDOWN_MS = 12_000L
         private const val INCOMING_MEDIA_TTL_MS = 180_000L
+        private const val PEER_PERSIST_INTERVAL_MS = 20_000L
+        private val PRIVATE_172_REGEX = Regex("^172\\.(1[6-9]|2\\d|3[01])\\.")
 
         @Volatile
         private var INSTANCE: P2pNodeEngine? = null

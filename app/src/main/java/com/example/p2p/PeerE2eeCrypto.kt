@@ -95,11 +95,14 @@ object PeerE2eeCrypto {
     private const val AES_GCM = "AES/GCM/NoPadding"
     private const val IV_LENGTH = 12
     private const val TAG_LENGTH_BITS = 128
-    private val secureRandom = SecureRandom()
+
+    private val threadLocalRandom = ThreadLocal.withInitial { SecureRandom() }
+    private val threadLocalGcmCipher = ThreadLocal.withInitial { Cipher.getInstance(AES_GCM) }
+    private val threadLocalSha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
 
     fun generateEcKeyPair(): KeyPair {
         val gen = KeyPairGenerator.getInstance("EC")
-        gen.initialize(ECGenParameterSpec(EC_CURVE), secureRandom)
+        gen.initialize(ECGenParameterSpec(EC_CURVE), threadLocalRandom.get()!!)
         return gen.generateKeyPair()
     }
 
@@ -124,7 +127,7 @@ object PeerE2eeCrypto {
         secondPub: ByteArray,
         sharedSecret: ByteArray
     ): SecretKey {
-        val md = MessageDigest.getInstance("SHA-256")
+        val md = threadLocalSha256.get()!!.apply { reset() }
         md.update(domain.toByteArray(Charsets.UTF_8))
         md.update(0.toByte())
         md.update(firstPub)
@@ -136,7 +139,7 @@ object PeerE2eeCrypto {
     }
 
     fun deriveSafetyFingerprint(firstPub: ByteArray, secondPub: ByteArray): String {
-        val md = MessageDigest.getInstance("SHA-256")
+        val md = threadLocalSha256.get()!!.apply { reset() }
         md.update("ether-e2ee-fp-v1".toByteArray(Charsets.UTF_8))
         md.update(firstPub)
         md.update(secondPub)
@@ -153,8 +156,8 @@ object PeerE2eeCrypto {
 
     fun encryptBytes(plaintext: ByteArray, length: Int, key: SecretKey): ByteArray {
         val iv = ByteArray(IV_LENGTH)
-        secureRandom.nextBytes(iv)
-        val cipher = Cipher.getInstance(AES_GCM)
+        threadLocalRandom.get()!!.nextBytes(iv)
+        val cipher = threadLocalGcmCipher.get()!!
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_LENGTH_BITS, iv))
         val ciphertext = cipher.doFinal(plaintext, 0, length)
         val output = ByteArray(IV_LENGTH + ciphertext.size)
@@ -166,9 +169,8 @@ object PeerE2eeCrypto {
     fun decryptBytes(packet: ByteArray, offset: Int, length: Int, key: SecretKey): ByteArray? {
         if (length <= IV_LENGTH + 16) return null
         return runCatching {
-            val iv = packet.copyOfRange(offset, offset + IV_LENGTH)
-            val cipher = Cipher.getInstance(AES_GCM)
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_LENGTH_BITS, iv))
+            val cipher = threadLocalGcmCipher.get()!!
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_LENGTH_BITS, packet, offset, IV_LENGTH))
             cipher.doFinal(packet, offset + IV_LENGTH, length - IV_LENGTH)
         }.getOrNull()
     }

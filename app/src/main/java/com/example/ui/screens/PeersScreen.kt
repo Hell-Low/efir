@@ -65,6 +65,7 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -102,6 +103,7 @@ import com.example.model.LocalNodeInfo
 import com.example.model.PeerConnectionState
 import com.example.model.PeerNode
 import com.example.model.WifiDirectPeer
+import com.example.update.GitHubReleaseInfo
 import com.example.update.GitHubUpdateChecker
 import com.example.update.GitHubUpdateState
 import com.example.vpn.MeshVpnState
@@ -131,7 +133,8 @@ fun PeersScreen(
     onStartCall: (String) -> Unit,
     onOpenChangelog: () -> Unit,
     onOpenUpdateDialog: () -> Unit,
-    onDownloadUpdate: (String) -> Unit,
+    onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
+    onCancelUpdateDownload: () -> Unit = {},
     onDismissUpdateBanner: () -> Unit,
     onShowMessage: (String) -> Unit,
     contentPadding: PaddingValues = PaddingValues(0.dp)
@@ -317,8 +320,11 @@ fun PeersScreen(
                     if (update != null && !updateState.isDismissed) {
                         item(key = "update_banner_compact") {
                             GitHubUpdateBanner(
+                                updateState = updateState,
                                 versionLabel = update.displayVersion,
-                                onDownload = { onDownloadUpdate(update.apkDownloadUrl) },
+                                onDownload = { onDownloadUpdate(update) },
+                                onCancelDownload = onCancelUpdateDownload,
+                                onOpenDetails = onOpenUpdateDialog,
                                 onDismiss = onDismissUpdateBanner
                             )
                         }
@@ -1545,11 +1551,15 @@ fun GitHubUpdateDialog(
     updateState: GitHubUpdateState,
     onDismiss: () -> Unit,
     onCheckUpdates: () -> Unit,
-    onDownloadUpdate: (String) -> Unit
+    onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
+    onCancelDownload: () -> Unit = {},
+    onOpenBrowserFallback: (String) -> Unit = {},
+    onDeleteCachedApk: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val installedVersionCode = remember(context) { GitHubUpdateChecker.getInstalledVersionCode(context) }
     val signingCertShort = remember(context) { GitHubUpdateChecker.getInstalledSigningCertShortHex(context) }
+    val hasDownloadedApk = !updateState.downloadedApkPath.isNullOrBlank()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1585,6 +1595,7 @@ fun GitHubUpdateDialog(
                         }
                     }
                     updateState.availableUpdate != null -> {
+                        val release = updateState.availableUpdate
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
@@ -1592,28 +1603,117 @@ fun GitHubUpdateDialog(
                         ) {
                             Column(
                                 modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = "${stringResource(R.string.updates_available_banner)}: ${updateState.availableUpdate.displayVersion}",
+                                    text = "${stringResource(R.string.updates_available_banner)}: ${release.displayVersion}",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
-                                if (updateState.availableUpdate.apkAssetName.isNotBlank()) {
+                                if (release.apkAssetName.isNotBlank()) {
                                     Text(
-                                        text = "Файл: ${updateState.availableUpdate.apkAssetName}",
+                                        text = "Файл: ${release.apkAssetName}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
                                     )
                                 }
-                                if (updateState.availableUpdate.releaseNotes.isNotBlank()) {
+                                if (updateState.isDownloading) {
+                                    val progress = updateState.downloadProgress
+                                    val bytesLabel = GitHubUpdateChecker.formatApkBytesLabel(
+                                        updateState.downloadedBytes,
+                                        updateState.totalBytes
+                                    )
+                                    val progressLabel = if (progress != null) {
+                                        stringResource(
+                                            R.string.updates_downloading_percent,
+                                            (progress * 100f).toInt().coerceIn(0, 100),
+                                            bytesLabel
+                                        )
+                                    } else {
+                                        "${stringResource(R.string.updates_downloading_label)} $bytesLabel"
+                                    }
                                     Text(
-                                        text = updateState.availableUpdate.releaseNotes,
+                                        text = progressLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.testTag("apk_download_progress_text")
+                                    )
+                                    if (progress != null) {
+                                        LinearProgressIndicator(
+                                            progress = { progress },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .testTag("apk_download_progress_bar")
+                                        )
+                                    } else {
+                                        LinearProgressIndicator(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .testTag("apk_download_progress_bar")
+                                        )
+                                    }
+                                } else if (hasDownloadedApk) {
+                                    Text(
+                                        text = stringResource(R.string.updates_installing_ready),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                if (updateState.downloadError != null) {
+                                    Text(
+                                        text = updateState.downloadError,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                                if (release.releaseNotes.isNotBlank()) {
+                                    Text(
+                                        text = release.releaseNotes,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
                                         maxLines = 4,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                }
+                            }
+                        }
+
+                        if (!updateState.isDownloading) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onOpenBrowserFallback(release.apkDownloadUrl) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("fallback_browser_update_button")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.updates_browser_fallback),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (hasDownloadedApk) {
+                                    OutlinedButton(
+                                        onClick = onDeleteCachedApk,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("delete_cached_apk_button")
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.updates_delete_apk),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1643,26 +1743,44 @@ fun GitHubUpdateDialog(
             }
         },
         confirmButton = {
-            if (updateState.availableUpdate != null) {
-                Button(
-                    onClick = { onDownloadUpdate(updateState.availableUpdate.apkDownloadUrl) },
-                    modifier = Modifier.testTag("download_apk_button")
-                ) {
-                    Text(stringResource(R.string.updates_download_apk))
+            val available = updateState.availableUpdate
+            when {
+                available != null && updateState.isDownloading -> {
+                    Button(
+                        onClick = onCancelDownload,
+                        modifier = Modifier.testTag("cancel_apk_download_button")
+                    ) {
+                        Text(stringResource(R.string.updates_cancel_download))
+                    }
                 }
-            } else if (updateState.repoSlug.isNotBlank()) {
-                Button(
-                    onClick = onCheckUpdates,
-                    enabled = !updateState.isChecking,
-                    modifier = Modifier.testTag("check_updates_button")
-                ) {
-                    Text(stringResource(R.string.updates_check_now))
+                available != null -> {
+                    Button(
+                        onClick = { onDownloadUpdate(available) },
+                        modifier = Modifier.testTag("download_apk_button")
+                    ) {
+                        Text(
+                            text = if (hasDownloadedApk) {
+                                stringResource(R.string.updates_install_now)
+                            } else {
+                                stringResource(R.string.updates_download_and_install)
+                            }
+                        )
+                    }
+                }
+                updateState.repoSlug.isNotBlank() -> {
+                    Button(
+                        onClick = onCheckUpdates,
+                        enabled = !updateState.isChecking,
+                        modifier = Modifier.testTag("check_updates_button")
+                    ) {
+                        Text(stringResource(R.string.updates_check_now))
+                    }
                 }
             }
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (updateState.availableUpdate != null && updateState.repoSlug.isNotBlank()) {
+                if (updateState.availableUpdate != null && !updateState.isDownloading && updateState.repoSlug.isNotBlank()) {
                     TextButton(
                         onClick = onCheckUpdates,
                         enabled = !updateState.isChecking

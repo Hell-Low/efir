@@ -14,13 +14,19 @@ import com.example.model.PeerNode
 import com.example.model.WifiDirectPeer
 import com.example.p2p.EtherNodeForegroundService
 import com.example.p2p.P2pNodeEngine
+import com.example.update.ApkDownloadResult
+import com.example.update.GitHubReleaseInfo
 import com.example.update.GitHubUpdateChecker
 import com.example.update.GitHubUpdateState
 import com.example.update.UpdateCheckResult
 import com.example.vpn.MeshVpnState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -51,8 +57,16 @@ class EtherViewModel(application: Application) : AndroidViewModel(application) {
     )
     val updateState: StateFlow<GitHubUpdateState> = _updateState.asStateFlow()
 
+    private val _apkReadyToInstall = MutableSharedFlow<File>(extraBufferCapacity = 2)
+    val apkReadyToInstall: SharedFlow<File> = _apkReadyToInstall.asSharedFlow()
+
+    private var downloadJob: Job? = null
+
     init {
         nodeEngine.startNode()
+        viewModelScope.launch(Dispatchers.IO) {
+            GitHubUpdateChecker.cleanupDownloadedApks(getApplication())
+        }
         if (_updateState.value.repoSlug.isNotBlank()) {
             checkForGitHubUpdates(isAutoCheck = true)
         }
@@ -119,6 +133,114 @@ class EtherViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+        }
+    }
+
+    fun startApkDownload(release: GitHubReleaseInfo) {
+        if (_updateState.value.isDownloading) return
+        val existingPath = _updateState.value.downloadedApkPath
+        if (!existingPath.isNullOrBlank()) {
+            val existingFile = File(existingPath)
+            if (existingFile.exists() && existingFile.length() > 0L) {
+                _apkReadyToInstall.tryEmit(existingFile)
+                return
+            }
+        }
+
+        val context = getApplication<Application>()
+        downloadJob?.cancel()
+        _updateState.update {
+            it.copy(
+                isDownloading = true,
+                downloadProgress = null,
+                downloadedBytes = 0L,
+                totalBytes = -1L,
+                downloadedApkPath = null,
+                downloadError = null
+            )
+        }
+
+        downloadJob = viewModelScope.launch {
+            var lastUiEmitMs = 0L
+            val result = GitHubUpdateChecker.downloadApk(
+                context = context,
+                downloadUrl = release.apkDownloadUrl,
+                assetName = release.apkAssetName.ifBlank { "ether-p2p-update.apk" },
+                onProgress = { downloaded, total ->
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val isDone = total > 0L && downloaded >= total
+                    if (isDone || now - lastUiEmitMs >= 80L) {
+                        lastUiEmitMs = now
+                        val fraction = if (total > 0L) {
+                            (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            null
+                        }
+                        _updateState.update {
+                            it.copy(
+                                isDownloading = true,
+                                downloadProgress = fraction,
+                                downloadedBytes = downloaded,
+                                totalBytes = total
+                            )
+                        }
+                    }
+                }
+            )
+
+            when (result) {
+                is ApkDownloadResult.Success -> {
+                    _updateState.update {
+                        it.copy(
+                            isDownloading = false,
+                            downloadProgress = 1f,
+                            downloadedApkPath = result.apkFile.absolutePath,
+                            downloadError = null
+                        )
+                    }
+                    _apkReadyToInstall.tryEmit(result.apkFile)
+                }
+                is ApkDownloadResult.Failed -> {
+                    _updateState.update {
+                        it.copy(
+                            isDownloading = false,
+                            downloadProgress = null,
+                            downloadError = result.reason
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelApkDownload() {
+        downloadJob?.cancel()
+        downloadJob = null
+        viewModelScope.launch(Dispatchers.IO) {
+            GitHubUpdateChecker.cleanupDownloadedApks(getApplication())
+        }
+        _updateState.update {
+            it.copy(
+                isDownloading = false,
+                downloadProgress = null,
+                downloadedBytes = 0L,
+                totalBytes = -1L,
+                downloadError = null
+            )
+        }
+    }
+
+    fun cleanupDownloadedApkCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            GitHubUpdateChecker.cleanupDownloadedApks(getApplication())
+        }
+        _updateState.update {
+            it.copy(
+                downloadedApkPath = null,
+                downloadProgress = null,
+                downloadedBytes = 0L,
+                totalBytes = -1L
+            )
         }
     }
 

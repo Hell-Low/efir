@@ -9,6 +9,8 @@ import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -47,6 +49,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -174,7 +177,12 @@ fun EtherApp(
     var pendingNearbyAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showNearbyDeniedDialog by remember { mutableStateOf(false) }
 
+    var pendingInstallApk by remember { mutableStateOf<File?>(null) }
+    var showInstallPermissionDialog by remember { mutableStateOf(false) }
+    var installLaunchTimestampMs by remember { mutableLongStateOf(0L) }
+
     val vpnPermissionDeniedText = stringResource(R.string.vpn_permission_denied)
+    val apkCleanedToastText = stringResource(R.string.updates_apk_cleaned)
 
     val vpnConsentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -349,6 +357,60 @@ fun EtherApp(
         }
     }
 
+    val apkInstallLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val elapsed = SystemClock.elapsedRealtime() - installLaunchTimestampMs
+        if (result.resultCode == Activity.RESULT_OK || elapsed >= 1200L) {
+            viewModel.cleanupDownloadedApkCache()
+            pendingInstallApk = null
+        }
+    }
+
+    fun launchApkInstaller(apkFile: File) {
+        if (!apkFile.exists()) {
+            viewModel.cleanupDownloadedApkCache()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()
+        ) {
+            pendingInstallApk = apkFile
+            showInstallPermissionDialog = true
+            return
+        }
+        runCatching {
+            val contentUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                putExtra(Intent.EXTRA_RETURN_RESULT, true)
+            }
+            installLaunchTimestampMs = SystemClock.elapsedRealtime()
+            apkInstallLauncher.launch(installIntent)
+        }.onFailure {
+            uiScope.launch {
+                snackbarHostState.showSnackbar("Не удалось запустить установщик APK")
+            }
+        }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val queuedFile = pendingInstallApk
+        if (queuedFile != null &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls())
+        ) {
+            pendingInstallApk = null
+            launchApkInstaller(queuedFile)
+        }
+    }
+
     fun openReceivedFile(ctx: Context, message: ChatMessage) {
         val path = message.mediaLocalPath ?: return
         val file = File(path)
@@ -407,6 +469,12 @@ fun EtherApp(
     LaunchedEffect(Unit) {
         viewModel.events.collect { msg ->
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.apkReadyToInstall.collect { apkFile ->
+            launchApkInstaller(apkFile)
         }
     }
 
@@ -504,7 +572,8 @@ fun EtherApp(
                                         onGoToNetworkTab = { currentTab = MainTab.NETWORK },
                                         onOpenChangelog = { showChangelogDialog = true },
                                         onOpenUpdateDialog = { showUpdateDialog = true },
-                                        onDownloadUpdate = ::openApkDownloadUrl,
+                                        onDownloadUpdate = { release -> viewModel.startApkDownload(release) },
+                                        onCancelUpdateDownload = viewModel::cancelApkDownload,
                                         onDismissUpdateBanner = viewModel::dismissUpdateBanner
                                     )
 
@@ -550,7 +619,8 @@ fun EtherApp(
                                         },
                                         onOpenChangelog = { showChangelogDialog = true },
                                         onOpenUpdateDialog = { showUpdateDialog = true },
-                                        onDownloadUpdate = ::openApkDownloadUrl,
+                                        onDownloadUpdate = { release -> viewModel.startApkDownload(release) },
+                                        onCancelUpdateDownload = viewModel::cancelApkDownload,
                                         onDismissUpdateBanner = viewModel::dismissUpdateBanner,
                                         onShowMessage = { message ->
                                             uiScope.launch {
@@ -637,7 +707,8 @@ fun EtherApp(
                                     onGoToNetworkTab = { currentTab = MainTab.NETWORK },
                                     onOpenChangelog = { showChangelogDialog = true },
                                     onOpenUpdateDialog = { showUpdateDialog = true },
-                                    onDownloadUpdate = ::openApkDownloadUrl,
+                                    onDownloadUpdate = { release -> viewModel.startApkDownload(release) },
+                                    onCancelUpdateDownload = viewModel::cancelApkDownload,
                                     onDismissUpdateBanner = viewModel::dismissUpdateBanner,
                                     contentPadding = tabContentPadding
                                 )
@@ -684,7 +755,8 @@ fun EtherApp(
                                     },
                                     onOpenChangelog = { showChangelogDialog = true },
                                     onOpenUpdateDialog = { showUpdateDialog = true },
-                                    onDownloadUpdate = ::openApkDownloadUrl,
+                                    onDownloadUpdate = { release -> viewModel.startApkDownload(release) },
+                                    onCancelUpdateDownload = viewModel::cancelApkDownload,
                                     onDismissUpdateBanner = viewModel::dismissUpdateBanner,
                                     onShowMessage = { message ->
                                         uiScope.launch {
@@ -850,9 +922,48 @@ fun EtherApp(
             updateState = updateState,
             onDismiss = { showUpdateDialog = false },
             onCheckUpdates = { viewModel.checkForGitHubUpdates() },
-            onDownloadUpdate = { url ->
+            onDownloadUpdate = { release ->
+                viewModel.startApkDownload(release)
+            },
+            onCancelDownload = viewModel::cancelApkDownload,
+            onOpenBrowserFallback = { url ->
                 showUpdateDialog = false
                 openApkDownloadUrl(url)
+            },
+            onDeleteCachedApk = {
+                viewModel.cleanupDownloadedApkCache()
+                uiScope.launch {
+                    snackbarHostState.showSnackbar(apkCleanedToastText)
+                }
+            }
+        )
+    }
+
+    if (showInstallPermissionDialog) {
+        AlertDialog(
+            onDismissRequest = { showInstallPermissionDialog = false },
+            title = { Text(stringResource(R.string.updates_install_permission_needed)) },
+            text = { Text(stringResource(R.string.updates_install_permission_desc)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showInstallPermissionDialog = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            val settingsIntent = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                            unknownSourcesLauncher.launch(settingsIntent)
+                        }
+                    }
+                ) {
+                    Text(stringResource(R.string.updates_open_settings))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showInstallPermissionDialog = false }) {
+                    Text(stringResource(R.string.cancel_action))
+                }
             }
         )
     }

@@ -438,5 +438,26 @@ class ExampleUnitTest {
         assertEquals(listOf("group:r1"), com.example.ui.screens.filterChatThreads(threads, "plan_release").map { it.conversationId })
         assertTrue(com.example.ui.screens.filterChatThreads(threads, "несуществующий").isEmpty())
     }
+
+    @Test
+    fun apkUpdateHelpersAndNodeCodeEdgeCasesWork() {
+        assertEquals(
+            "ether-p2p-v1.3.20-release.apk",
+            GitHubUpdateChecker.sanitizeApkFileName("../dir/ether-p2p-v1.3.20-release.apk")
+        )
+        assertEquals("ether_update.apk", GitHubUpdateChecker.sanitizeApkFileName("ether update"))
+        assertEquals("ether-update.apk", GitHubUpdateChecker.sanitizeApkFileName(""))
+
+        assertEquals("512 Б", GitHubUpdateChecker.formatApkBytesLabel(512L, -1L))
+        assertEquals("200 КБ", GitHubUpdateChecker.formatApkBytesLabel(200L * 1024L, 0L))
+        assertEquals("5.0 МБ / 10.0 МБ", GitHubUpdateChecker.formatApkBytesLabel(5L * 1024L * 1024L, 10L * 1024L * 1024L))
+
+        // Zero-allocation NodeCodeCodec IPv4 validation edge cases
+        assertEquals("", NodeCodeCodec.encode("192.168.1", 50500))
+        assertEquals("", NodeCodeCodec.encode("192.168.1.256", 50500))
+        assertEquals("", NodeCodeCodec.encode("192.168..1", 50500))
+        assertEquals("", NodeCodeCodec.encode("192.168.1.1.", 50500))
+        assertEquals("", NodeCodeCodec.encode("192.168.1.1", 0))
+    }
 }
 

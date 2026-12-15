@@ -144,4 +144,16 @@
     <string name="chat_date_yesterday">Вчера</string>
     <string name="message_copied_toast">Сообщение скопировано</string>
     <string name="scroll_to_bottom_cd">К последним сообщениям</string>
+    <string name="updates_download_and_install">Обновить</string>
+    <string name="updates_downloading_label">Загрузка APK…</string>
+    <string name="updates_downloading_percent">Загрузка: %1$d%% (%2$s)</string>
+    <string name="updates_installing_ready">APK загружен, открываем установщик…</string>
+    <string name="updates_install_now">Установить APK</string>
+    <string name="updates_delete_apk">Удалить APK</string>
+    <string name="updates_apk_cleaned">Временный файл APK удалён</string>
+    <string name="updates_browser_fallback">Через браузер</string>
+    <string name="updates_cancel_download">Отмена</string>
+    <string name="updates_install_permission_needed">Разрешите установку обновлений из «Эфира»</string>
+    <string name="updates_install_permission_desc">Для автоматической установки обновлений внутри приложения включите тумблер «Установка неизвестных приложений» для «Эфира» в настройках, затем вернитесь назад.</string>
+    <string name="updates_open_settings">Настройки</string>
 </resources>
